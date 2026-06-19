@@ -142,6 +142,7 @@ class HostConfig(BaseModel):
     tuple is indexed per adsorbate species; each inner tuple lists spheres for that
     species and may have variable length."""
     init_adsorbate_file: str | None = None
+    restart_buffer_adsorbates: int = 500
 
 class LJConfig(BaseModel):
     """Lennard-Jones force-field parameters."""
@@ -447,15 +448,13 @@ def mcmc_state_from_config(
 
     init_adsorbate_file = getattr(host, "init_adsorbate_file", None)
 
-    print("Restart file:", init_adsorbate_file)
-    print("n_host =", n_host)
-    print("restart_pos shape =", restart_pos.shape)
-    print("motif_size =", motif_size)
-    print("n_restart =", n_restart)
-
     if init_adsorbate_file is not None:
         atoms = ase.io.read(init_adsorbate_file, index=-1)
         restart_pos = np.asarray(atoms.get_positions(), dtype=float)
+
+        print("Restart file:", init_adsorbate_file)
+        print("n_host =", n_host)
+        print("restart_pos shape =", restart_pos.shape)
 
         # If restart file contains host + adsorbates, strip host atoms.
         # Assumes host atoms are first, matching your restart_ua_with_host.extxyz.
@@ -470,6 +469,7 @@ def mcmc_state_from_config(
         motif_idx = 0
         idx = Index.integer(np.array([motif_idx]), label=MotifId)
         motif_size = int(motifs.data.positions.shape[0])
+        print("motif_size =", motif_size)
 
         if len(restart_pos) % motif_size != 0:
             raise ValueError(
@@ -478,7 +478,8 @@ def mcmc_state_from_config(
             )
 
         n_restart = len(restart_pos) // motif_size
-
+        print("n_restart =", n_restart)
+ 
         for m in range(n_restart):
             start = m * motif_size
             stop = start + motif_size
@@ -486,10 +487,11 @@ def mcmc_state_from_config(
             mol_p, mol_g = _make_molecule(motifs, idx, cell, key)
 
             # Replace random molecule coordinates by restart coordinates.
-            mol_p = lens(lambda x: x.positions, cls=MCMCParticles).set(
-                mol_p,
-                jnp.asarray(restart_pos[start:stop]),
-            )
+            #mol_p = lens(lambda x: x.positions, cls=MCMCParticles).set(
+             #   mol_p,
+            #    jnp.asarray(restart_pos[start:stop]),
+            #)
+            mol_p = bind( mol_p, lambda x: x.data.positions).set(jnp.asarray(restart_pos[start:stop])) 
 
             ads_parts.append(mol_p)
             ads_groups.append(mol_g)

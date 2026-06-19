@@ -372,6 +372,24 @@ def init_state(key: Array, config: Config) -> MCMCState:
         f"{len(groups)} molecules, across {len(system)} systems."
     )
     max_adsorbates = estimate_max_adsorbates(particles, motifs, system)
+ 
+    restart_caps = []
+    for host in config.hosts:
+        if host.init_adsorbate_file is not None:
+           restart_caps.append(host.restart_buffer_adsorbates)
+        else:
+           restart_caps.append(0)
+
+    restart_caps = Table.arange(
+      jnp.asarray(restart_caps, dtype=int),
+      label=SystemId,
+    )
+
+    max_adsorbates = Table.arange(
+     jnp.maximum(max_adsorbates.data, restart_caps.data),
+     label=SystemId,
+    )
+
     n_sys = len(system)
     lj_params = GlobalTailCorrectedLennardJonesParameters.from_dict(
         cutoff=config.lj.cutoff,
