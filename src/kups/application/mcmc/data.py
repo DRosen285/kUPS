@@ -141,7 +141,7 @@ class HostConfig(BaseModel):
     """Blocking spheres preventing adsorbate placement in selected regions. Outer
     tuple is indexed per adsorbate species; each inner tuple lists spheres for that
     species and may have variable length."""
-
+    init_adsorbate_file: str | None = None
 
 class LJConfig(BaseModel):
     """Lennard-Jones force-field parameters."""
@@ -440,16 +440,68 @@ def mcmc_state_from_config(
         label=GroupId,
     )
 
+
     # Place initial adsorbates
     ads_parts: list[Table[ParticleId, MCMCParticles]] = []
     ads_groups: list[Table[GroupId, MCMCGroup]] = []
-    for motif_idx, n_init in enumerate(host.init_adsorbates):
+
+    init_adsorbate_file = getattr(host, "init_adsorbate_file", None)
+
+    print("Restart file:", init_adsorbate_file)
+    print("n_host =", n_host)
+    print("restart_pos shape =", restart_pos.shape)
+    print("motif_size =", motif_size)
+    print("n_restart =", n_restart)
+
+    if init_adsorbate_file is not None:
+        atoms = ase.io.read(init_adsorbate_file, index=-1)
+        restart_pos = np.asarray(atoms.get_positions(), dtype=float)
+
+        # If restart file contains host + adsorbates, strip host atoms.
+        # Assumes host atoms are first, matching your restart_ua_with_host.extxyz.
+        if len(restart_pos) > n_host:
+            restart_pos = restart_pos[n_host:]
+
+        if len(host.init_adsorbates) != 1:
+            raise ValueError(
+                "init_adsorbate_file restart currently supports one adsorbate species."
+            )
+
+        motif_idx = 0
         idx = Index.integer(np.array([motif_idx]), label=MotifId)
-        for _ in range(n_init):
-            key, subkey = jax.random.split(key)
-            mol_p, mol_g = _make_molecule(motifs, idx, cell, subkey)
+        motif_size = int(motifs.data.positions.shape[0])
+
+        if len(restart_pos) % motif_size != 0:
+            raise ValueError(
+                f"Restart adsorbate atom count ({len(restart_pos)}) is not "
+                f"divisible by motif size ({motif_size})."
+            )
+
+        n_restart = len(restart_pos) // motif_size
+
+        for m in range(n_restart):
+            start = m * motif_size
+            stop = start + motif_size
+
+            mol_p, mol_g = _make_molecule(motifs, idx, cell, key)
+
+            # Replace random molecule coordinates by restart coordinates.
+            mol_p = lens(lambda x: x.positions, cls=MCMCParticles).set(
+                mol_p,
+                jnp.asarray(restart_pos[start:stop]),
+            )
+
             ads_parts.append(mol_p)
             ads_groups.append(mol_g)
+
+    else:
+        for motif_idx, n_init in enumerate(host.init_adsorbates):
+            idx = Index.integer(np.array([motif_idx]), label=MotifId)
+            for _ in range(n_init):
+                key, subkey = jax.random.split(key)
+                mol_p, mol_g = _make_molecule(motifs, idx, cell, subkey)
+                ads_parts.append(mol_p)
+                ads_groups.append(mol_g)
 
     # Merge host + adsorbate parts
     particles, groups = Table.union(
