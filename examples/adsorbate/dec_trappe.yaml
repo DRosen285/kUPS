@@ -1,0 +1,39 @@
+# adsorbate/dec_trappe.yaml
+# Diethyl carbonate, DEC, TraPPE-UA
+# Topology/order from SB8/trappe-electrolyte DEC_TraPPE.itp
+# Charges from DEC_TraPPE.itp; LJ symbols map to entries below.
+# NOTE: Replace positions with optimized rigid-site coordinates if you need GCMC rotations.
+
+critical_temperature: 590.0
+critical_pressure: 3_300_000
+acentric_factor: 0.35
+
+symbols:
+  - O_0132a   # O1 carbonyl oxygen
+  - C_0332c   # C2 carbonyl carbon
+  - O_0241c   # O3 ester oxygen
+  - O_0241c   # O4 ester oxygen
+  - C_2241e   # C5 CH2
+  - C_2241e   # C6 CH2
+  - C_3141a   # C7 CH3
+  - C_3141a   # C8 CH3
+
+charges:
+  - -0.614
+  -  0.932
+  - -0.448
+  - -0.448
+  -  0.289
+  -  0.289
+  -  0.000
+  -  0.000
+
+positions:
+  - [ 0.062978,  1.563565,  0.002480]
+  - [ 0.014394,  0.357290,  0.000532]
+  - [-1.099858, -0.379339,  0.000954]
+  - [ 1.065805, -0.466574, -0.002393]
+  - [-2.336943,  0.352365,  0.005064]
+  - [ 2.357690,  0.163306, -0.004834]
+  - [-3.465917, -0.657041,  0.004818]
+  - [ 3.401851, -0.933571, -0.006622]
