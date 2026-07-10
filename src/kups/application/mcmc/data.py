@@ -140,8 +140,16 @@ class HostConfig(BaseModel):
     """Blocking spheres preventing adsorbate placement in selected regions. Outer
     tuple is indexed per adsorbate species; each inner tuple lists spheres for that
     species and may have variable length."""
+    buffer_adsorbates: int = 500
+    """
+    Number of additional adsorbate molecule slots to reserve.
+
+    This affects only internal storage capacity and has no effect on
+    the thermodynamics or equilibrium loading.
+    increase this when using restart files or when simulations are
+    expected to insert many molecules.
+    """
     init_adsorbate_file: str | None = None
-    restart_buffer_adsorbates: int = 500
 
 class LJConfig(BaseModel):
     """Lennard-Jones force-field parameters."""
