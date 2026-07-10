@@ -9,12 +9,12 @@ accuracy trade-offs.
 
 ## Call Contract
 
-Neighbor lists are called as ``neighborlist(lh, systems, *, rh=None,
-for_indices=None)``. ``lh`` is the self-graph/output table. Use keyword-only
-``rh`` only for true bipartite queries. Use keyword-only ``for_indices`` only
-for self-graph updates; it is mutually exclusive with ``rh`` and names affected
-``lh`` ids after the caller has already written updated particle data into
-``lh``.
+Neighbor lists are called as ``neighborlist(keys, systems, *, queries=None,
+queried_keys=None)``. ``keys`` is the self-graph/output table. Use keyword-only
+``queries`` only for true bipartite queries. Use keyword-only ``queried_keys``
+only for self-graph updates; it is mutually exclusive with ``queries`` and names
+affected ``keys`` ids after the caller has already written updated particle data
+into ``keys``.
 
 ## Core Components
 
@@ -58,7 +58,7 @@ These cover non-cutoff cases under the same `NeighborList[D]` protocol.
 7. **[FixedEdgesNeighborList][kups.core.neighborlist.FixedEdgesNeighborList]**:
    stores fixed edge topology for bonded edge sets supplied by the state and
    computes current periodic shifts during calls. Affected self-graph calls use
-   ``for_indices`` and return only rows touched by those affected ``lh`` ids.
+   ``queried_keys`` and return only rows touched by those affected ``keys`` ids.
 
 ## Pipeline Primitives
 
@@ -71,10 +71,12 @@ wanting custom behavior can compose their own pipeline directly.
 """
 
 from kups.core.neighborlist.adaptive import (
-    CutoffNeighborListPolicy,
-    CutoffNeighborListStrategy,
-    IsAdaptiveCutoffNeighborListState,
-    adaptive_cutoff_neighborlist_from_state,
+    AdaptiveNeighborList,
+    NeighborListCandidate,
+    NeighborListCost,
+    all_dense_cost,
+    cell_list_cost,
+    dense_cost,
 )
 from kups.core.neighborlist.all_connected import (
     InclusionGroupSelector,
@@ -108,10 +110,10 @@ from kups.core.neighborlist.fixed import (
 from kups.core.neighborlist.masks import (
     DistanceCutoffMask,
     ExclusionMask,
-    ForIndicesDedupMask,
     InBoundsMask,
     InclusionMatchMask,
-    TouchesForIndicesMask,
+    QueriedKeysDedupMask,
+    TouchesQueriedKeysMask,
 )
 from kups.core.neighborlist.parameters import UniversalNeighborlistParameters
 from kups.core.neighborlist.pipeline import Pipeline
@@ -137,6 +139,7 @@ from kups.core.neighborlist.types import (
 )
 
 __all__ = [
+    "AdaptiveNeighborList",
     "AllDenseNearestNeighborList",
     "AllDenseSelector",
     "CandidateBatch",
@@ -144,20 +147,17 @@ __all__ = [
     "CellListNeighborList",
     "CellListSelector",
     "Compactor",
-    "CutoffNeighborListPolicy",
-    "CutoffNeighborListStrategy",
     "DenseNearestNeighborList",
     "DenseSelector",
     "DistanceCutoffMask",
     "Edges",
     "EmptyNeighborList",
     "ExclusionMask",
-    "TouchesForIndicesMask",
+    "TouchesQueriedKeysMask",
     "FixedEdgesNeighborList",
     "InBoundsMask",
     "InclusionGroupSelector",
     "InclusionMatchMask",
-    "IsAdaptiveCutoffNeighborListState",
     "IsAllDenseNeighborListParams",
     "IsCellListParams",
     "IsDenseNeighborlistParams",
@@ -167,7 +167,9 @@ __all__ = [
     "MaskOnlyCompactor",
     "MirrorPairEdges",
     "NeighborList",
+    "NeighborListCandidate",
     "NeighborListChangesResult",
+    "NeighborListCost",
     "NeighborListFactory",
     "NeighborListPoints",
     "NeighborListSystems",
@@ -178,9 +180,11 @@ __all__ = [
     "ReduceCompactor",
     "RefineCutoffNeighborList",
     "RefineMaskNeighborList",
-    "ForIndicesDedupMask",
+    "QueriedKeysDedupMask",
     "UniversalNeighborlistParameters",
-    "adaptive_cutoff_neighborlist_from_state",
     "all_connected_neighborlist",
+    "all_dense_cost",
+    "cell_list_cost",
+    "dense_cost",
     "neighborlist_changes",
 ]

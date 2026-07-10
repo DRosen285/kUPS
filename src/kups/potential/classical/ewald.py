@@ -11,13 +11,13 @@ updates via cached structure factors for efficient Monte Carlo.
 from __future__ import annotations
 
 import functools
+import warnings
 from typing import (
     TYPE_CHECKING,
     Any,
     Callable,
     Literal,
     Protocol,
-    overload,
 )
 
 import einops
@@ -32,51 +32,50 @@ from scipy.special import erfc
 from kups.core.cell import AnyPeriodicity, Cell, Periodic3D
 from kups.core.constants import BOHR, HARTREE
 from kups.core.data import Index, Table, WithIndices
-from kups.core.lens import Lens, NestedLens, SimpleLens, View, bind
+from kups.core.lens import Lens, View, bind, lens
 from kups.core.neighborlist import (
     EmptyNeighborList,
-    IsAdaptiveCutoffNeighborListState,
-    IsUniversalNeighborlistParams,
     NeighborList,
-    NeighborListFactory,
-    adaptive_cutoff_neighborlist_from_state,
     all_connected_neighborlist,
 )
 from kups.core.patch import Accept, IdPatch, Patch, Probe, WithPatch
 from kups.core.potential import (
     EMPTY,
     EMPTY_LENS,
-    EmptyType,
     Energy,
     Potential,
     PotentialOut,
+    ScaledPotential,
     SummedPotential,
-    empty_patch_idx_view,
 )
 from kups.core.typing import (
     ExclusionId,
-    HasCache,
     HasCell,
     HasCharges,
     InclusionId,
-    IsState,
-    MaybeCached,
     ParticleId,
     SystemId,
 )
 from kups.core.utils.functools import pipe
-from kups.core.utils.jax import dataclass, field, no_jax_tracing, tree_zeros_like
+from kups.core.utils.jax import (
+    dataclass,
+    field,
+    no_jax_tracing,
+    tree_zeros_like,
+)
 from kups.core.utils.math import triangular_3x3_matmul
 from kups.core.utils.ops import where_broadcast_last
 from kups.potential.classical.coulomb import _pairwise_coulomb_energy
 from kups.potential.common.energy import (
     EnergyFunction,
-    PositionAndCell,
     PotentialFromEnergy,
     Sum,
     SumComposer,
     Summand,
-    position_and_cell_idx_view,
+)
+from kups.potential.common.geometry import (
+    Geometry,
+    PositionsAndSystemIndex,
 )
 from kups.potential.common.graph import (
     GraphConstructor,
@@ -90,6 +89,14 @@ from kups.potential.common.graph import (
 
 TO_STANDARD_UNITS = HARTREE * BOHR
 """Conversion factor from atomic units to standard energy units."""
+
+pointcloud_geometry: Lens[Any, Geometry] = lens(
+    lambda pc: Geometry(
+        pc.particles.map_data(lambda p: PositionsAndSystemIndex(p.positions, p.system)),
+        pc.systems.map_data(lambda s: s.cell),
+    )
+)
+"""Adapter bridging the Ewald ``PointCloud`` sub-input to ``Geometry``."""
 
 
 @dataclass
@@ -331,27 +338,6 @@ def ewald_short_range_energy(
     return WithPatch(total, IdPatch[Any]())
 
 
-def exclusion_correction_energy(
-    inp: EwaldShortRangeInput,
-) -> WithPatch[Table[SystemId, Energy], IdPatch[Any]]:
-    """Correction for excluded pairs (e.g., bonded atoms).
-
-    Math: ``E_excl = E_sr(excluded) - E_vacuum(excluded)``.
-
-    Subtracts the vacuum Coulomb energy from the short-range Ewald energy
-    for excluded pairs, ensuring they have zero net Coulomb interaction
-    in the total Ewald sum.
-    """
-    return WithPatch(
-        jax.tree.map(
-            jnp.subtract,
-            ewald_short_range_energy(inp).data,
-            _pairwise_coulomb_energy(inp).data,
-        ),
-        IdPatch[Any](),
-    )
-
-
 def long_range(inp: EwaldLongRangeInput[Any], structure_factor: Array) -> Energy:
     """Reciprocal-space energy from structure factors.
 
@@ -524,7 +510,7 @@ def _structure_factor_update_jvp(
         full_response_dot += einops.einsum(
             d_positions,
             kvecs[batch_mask.indices],
-            "particles dim, particles shifts dim, -> particles shifts",
+            "particles dim, particles shifts dim -> particles shifts",
         )[..., None]
     if not isinstance(d_kvecs, jax.custom_derivatives.SymbolicZero):
         full_response_dot += einops.einsum(
@@ -588,15 +574,40 @@ def structure_factor[State](
     return sk, patch
 
 
+def ewald_net_charge_energy(inp: EwaldLongRangeInput[Any]) -> Table[SystemId, Energy]:
+    """Neutralizing-background correction for systems with nonzero net charge.
+
+    Math: ``E_net = -(pi / (2 * V * alpha^2)) * Q^2 * TO_STANDARD_UNITS`` where
+    ``Q = sum_i q_i`` is the per-system net charge and ``V`` the cell volume.
+
+    Replaces the omitted (divergent) ``k = 0`` term of the reciprocal sum with a
+    uniform neutralizing background, restoring independence of the total energy
+    from ``alpha``. Vanishes for charge-neutral systems. Position-independent (no
+    forces) but volume-dependent, so it contributes to the virial/pressure.
+    """
+    particles = inp.point_cloud.particles.data
+    sys_idx = inp.point_cloud.systems.index
+    net_charge = jax.ops.segment_sum(
+        particles.charges,
+        particles.system.indices,
+        inp.point_cloud.batch_size,
+        mode="drop",
+    )
+    alpha = inp.parameters.alpha[sys_idx]
+    energies = -jnp.pi / (2 * inp.volume * alpha**2) * net_charge**2 * TO_STANDARD_UNITS
+    return Table.arange(energies, label=SystemId)
+
+
 def ewald_long_range_energy[State](
     inp: EwaldLongRangeInput[State],
 ) -> WithPatch[Table[SystemId, Energy], Patch[State]]:
     """Reciprocal-space (long-range) Ewald energy.
 
-    Math: ``E_lr = TO_STANDARD_UNITS * sum_k P(k) * |S(k)|^2``.
+    Math: ``E_lr = TO_STANDARD_UNITS * sum_k P(k) * |S(k)|^2 + E_net``.
 
-    Wraps ``structure_factor`` + ``long_range`` and returns a cache patch
-    for structure factor updates on MC accept/reject.
+    Wraps ``structure_factor`` + ``long_range``, adds the neutralizing-background
+    correction (``ewald_net_charge_energy``) for nonzero net charge, and returns a
+    cache patch for structure factor updates on MC accept/reject.
     """
     structure_out, patch = structure_factor(inp)
     energy = long_range(inp, structure_out)
@@ -604,7 +615,8 @@ def ewald_long_range_energy[State](
         f"Expected energy shape {(inp.point_cloud.batch_size,)} but got {energy.shape}."
     )
     energy = energy * TO_STANDARD_UNITS
-    return WithPatch(Table.arange(energy, label=SystemId), patch)
+    total = ewald_net_charge_energy(inp).map_data(lambda e_net: e_net + energy)
+    return WithPatch(total, patch)
 
 
 @dataclass
@@ -720,12 +732,7 @@ def make_ewald_short_range_potential[
             ),
             parameter_view=parameter_view,
         ),
-        gradient_lens=NestedLens(
-            SimpleLens[
-                EwaldShortRangeInput, PointCloud[IsEwaldPointData, HasCell[Periodic3D]]
-            ](lambda state: state.graph),
-            gradient_lens,
-        ),
+        gradient_lens=lens(lambda x: x.graph).nest(gradient_lens),
         hessian_lens=hessian_lens,
         cache_lens=cache_lens,
         hessian_idx_view=hessian_idx_view,
@@ -761,13 +768,7 @@ def make_ewald_long_range_potential[
             parameters=parameter_lens,
             cache=cache_lens,
         ),
-        gradient_lens=NestedLens(
-            SimpleLens[
-                EwaldLongRangeInput[State],
-                PointCloud[IsEwaldPointData, HasCell[Periodic3D]],
-            ](lambda state: state.point_cloud),
-            gradient_lens,
-        ),
+        gradient_lens=lens(lambda x: x.point_cloud).nest(gradient_lens),
         hessian_lens=hessian_lens,
         cache_lens=cache_lens.focus(lambda x: x.long_range) if cache_lens else None,
         hessian_idx_view=hessian_idx_view,
@@ -805,12 +806,7 @@ def make_ewald_self_interaction_potential[
             ),
             parameter_view=parameter_view,
         ),
-        gradient_lens=NestedLens(
-            SimpleLens[
-                EwaldSelfInput, PointCloud[IsEwaldPointData, HasCell[Periodic3D]]
-            ](lambda state: state.graph),
-            gradient_lens,
-        ),
+        gradient_lens=lens(lambda x: x.graph).nest(gradient_lens),
         hessian_lens=hessian_lens,
         cache_lens=cache_lens,
         hessian_idx_view=hessian_idx_view,
@@ -887,16 +883,15 @@ def make_ewald_potential[
     ) -> Table[ParticleId, _ParticleData]:
         """Convert particles, deriving inclusion from `inclusion_fn`."""
         p = indexed.data
-        particle_ids = tuple(indexed.keys)
-        excl = Index(particle_ids, jnp.arange(len(particle_ids)), _cls=indexed.cls)
+        excl = Index.arange(len(indexed), label=ExclusionId)
         return Table(
             indexed.keys,
             _ParticleData(
                 p.positions,
                 p.charges,
                 p.system,
-                inclusion=inclusion_fn(p).to_cls(InclusionId),
-                exclusion=excl.to_cls(ExclusionId),
+                inclusion=inclusion_fn(p),
+                exclusion=excl,
             ),
         )
 
@@ -1015,172 +1010,20 @@ def make_ewald_potential[
         probe=excl_probe,
     )
     exclusion_correction = PotentialFromEnergy(
-        energy_fn=exclusion_correction_energy,
-        composer=LocalGraphSumComposer(excl_rg, parameter_lens),
-        gradient_lens=NestedLens(
-            SimpleLens[
-                GraphPotentialInput[
-                    EwaldParameters, _ParticleData, HasCell[Periodic3D], Literal[2]
-                ],
-                PointCloud[_ParticleData, HasCell[Periodic3D]],
-            ](lambda state: state.graph),
-            gradient_lens,
-        ),
+        energy_fn=_pairwise_coulomb_energy,
+        composer=LocalGraphSumComposer(excl_rg, lambda x: None),
+        gradient_lens=lens(lambda x: x.graph).nest(gradient_lens),
         hessian_lens=hessian_lens,
         cache_lens=cache_lens.focus(lambda x: x.exclusion) if cache_lens else None,
         hessian_idx_view=hessian_idx_view,
         patch_idx_view=patch_idx_view,
     )
+    exclusion_correction = ScaledPotential(exclusion_correction, -1)
     if include_exclusion_mask:
         return EwaldPotential(
             (sr_potential, lr_potential, self_potential, exclusion_correction)
         )
     return EwaldPotential((sr_potential, lr_potential, self_potential))
-
-
-class IsEwaldState[Params](
-    IsState[IsEwaldPointData, HasCell[Periodic3D]],
-    IsAdaptiveCutoffNeighborListState[IsUniversalNeighborlistParams],
-    Protocol,
-):
-    """Protocol for states providing all inputs for the Ewald potential."""
-
-    @property
-    def ewald_parameters(self) -> Params: ...
-
-
-@overload
-def make_ewald_from_state[State](
-    state: Lens[State, IsEwaldState[MaybeCached[EwaldParameters, Any]]],
-    probe: None = None,
-    *,
-    compute_position_and_cell_gradients: Literal[False] = ...,
-    include_exclusion_mask: bool = False,
-    neighborlist_factory: NeighborListFactory[
-        IsEwaldState[MaybeCached[EwaldParameters, Any]]
-    ] = ...,
-) -> EwaldPotential[State, EmptyType, EmptyType, Patch[Any]]: ...
-
-
-@overload
-def make_ewald_from_state[State](
-    state: Lens[State, IsEwaldState[MaybeCached[EwaldParameters, Any]]],
-    probe: None = None,
-    *,
-    compute_position_and_cell_gradients: Literal[True],
-    include_exclusion_mask: bool = False,
-    neighborlist_factory: NeighborListFactory[
-        IsEwaldState[MaybeCached[EwaldParameters, Any]]
-    ] = ...,
-) -> EwaldPotential[State, PositionAndCell, EmptyType, Patch[Any]]: ...
-
-
-@overload
-def make_ewald_from_state[State, P: Patch[Any]](
-    state: Lens[
-        State, IsEwaldState[HasCache[EwaldParameters, EwaldCache[EmptyType, EmptyType]]]
-    ],
-    probe: Probe[State, P, IsGraphProbe[IsEwaldPointData, Literal[2]]],
-    *,
-    compute_position_and_cell_gradients: Literal[False] = ...,
-    include_exclusion_mask: bool = False,
-    neighborlist_factory: NeighborListFactory[
-        IsEwaldState[HasCache[EwaldParameters, EwaldCache[EmptyType, EmptyType]]]
-    ] = ...,
-) -> EwaldPotential[State, EmptyType, EmptyType, P]: ...
-
-
-@overload
-def make_ewald_from_state[State, P: Patch[Any]](
-    state: Lens[
-        State,
-        IsEwaldState[HasCache[EwaldParameters, EwaldCache[PositionAndCell, EmptyType]]],
-    ],
-    probe: Probe[State, P, IsGraphProbe[IsEwaldPointData, Literal[2]]],
-    *,
-    compute_position_and_cell_gradients: Literal[True],
-    include_exclusion_mask: bool = False,
-    neighborlist_factory: NeighborListFactory[
-        IsEwaldState[HasCache[EwaldParameters, EwaldCache[PositionAndCell, EmptyType]]]
-    ] = ...,
-) -> EwaldPotential[State, PositionAndCell, EmptyType, P]: ...
-
-
-def make_ewald_from_state(
-    state: Any,
-    probe: Any = None,
-    *,
-    compute_position_and_cell_gradients: bool = False,
-    include_exclusion_mask: bool = False,
-    neighborlist_factory: NeighborListFactory[
-        Any
-    ] = adaptive_cutoff_neighborlist_from_state,
-) -> Any:
-    """Create an Ewald potential from a typed state, optionally with incremental updates.
-
-    When ``probe`` is ``None``, builds a static potential by extracting
-    components directly from the state.  When a probe is provided, the
-    potential supports incremental (cached) evaluation via the probe's
-    patch mechanism.
-
-    Args:
-        state: Lens focusing on the Ewald state (particles, systems,
-            neighborlist, and ewald_parameters).
-        probe: Probe for incremental updates. ``None`` for a static
-            potential.
-        compute_position_and_cell_gradients: When ``True``, the
-            returned potential computes gradients w.r.t. particle
-            positions and lattice vectors (for forces / stress).
-            Gradient type becomes ``PositionAndCell``.
-        include_exclusion_mask: Whether to include the exclusion
-            correction term in the returned potential.
-
-    Returns:
-        An ``EwaldPotential`` combining short-range, long-range,
-        self-energy, and (optionally) exclusion-correction terms.
-        Gradient type is ``PositionAndCell`` when gradients are
-        requested, ``EmptyType`` otherwise.
-    """
-    gradient_lens: Any = EMPTY_LENS
-    patch_idx_view = empty_patch_idx_view
-    if compute_position_and_cell_gradients:
-        gradient_lens = SimpleLens[
-            PointCloud[IsEwaldPointData, HasCell[Periodic3D]], PositionAndCell
-        ](
-            lambda pc: PositionAndCell(
-                pc.particles.map_data(lambda p: p.positions),
-                pc.systems.map_data(lambda s: s.cell),
-            )
-        )
-        patch_idx_view = position_and_cell_idx_view
-    param_view = state.focus(
-        lambda x: (
-            x.ewald_parameters.data
-            if isinstance(x.ewald_parameters, HasCache)
-            else x.ewald_parameters
-        )
-    )
-    cache_view = None
-    if probe is not None:
-        param_view = state.focus(lambda x: x.ewald_parameters.data)
-        cache_view = state.focus(lambda x: x.ewald_parameters.cache)
-
-    def neighborlist_view(s: Any) -> NeighborList[Literal[2]]:
-        return neighborlist_factory(state(s), param_view(s).cutoff)
-
-    return make_ewald_potential(
-        state.focus(lambda x: x.particles),
-        state.focus(lambda x: x.systems),
-        neighborlist_view,
-        param_view,
-        cache_view,
-        probe,
-        gradient_lens,
-        EMPTY_LENS,
-        EMPTY_LENS,
-        patch_idx_view=patch_idx_view,
-        include_exclusion_mask=include_exclusion_mask,
-    )
 
 
 @dataclass
@@ -1222,6 +1065,13 @@ def estimate_ewald_parameters(
     # Note: only runs on a single system, not a batch of systems.
     # Input validation
     charges_np = np.asarray(charges)
+    net_charge = float(charges_np.astype(np.float64).sum())
+    if abs(net_charge) > 1e-6:
+        warnings.warn(
+            f"System is not charge neutral (net charge {net_charge:.4g} e); "
+            "the neutralizing-background correction will be applied.",
+            stacklevel=2,
+        )
     volume = np.asarray(cell.volume)
     Q2 = np.vdot(charges_np, charges_np)
     N = charges.size

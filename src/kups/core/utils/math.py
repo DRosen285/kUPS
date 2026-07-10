@@ -8,13 +8,16 @@ factorial ratios, polynomial root finding, and optimized matrix operations for
 3×3 matrices.
 """
 
+from __future__ import annotations
+
 from enum import StrEnum
+from typing import TYPE_CHECKING, Protocol, overload, override, runtime_checkable
 
 import jax
 import jax.numpy as jnp
 from jax import Array
 
-from kups.core.utils.jax import jit, vectorize
+from kups.core.utils.jax import dataclass, jit, vectorize
 
 
 @jit
@@ -137,9 +140,9 @@ def triangular_3x3_det_and_inverse(
 ) -> tuple[jax.Array, jax.Array]:
     """Compute determinant and inverse of triangular 3×3 matrices.
 
-    Optimized computation for triangular matrices that exploits their structure.
-    Determinant is simply the product of diagonal elements, and inverse is
-    computed via triangular solve.
+    Exploits triangular structure with closed-form expressions: the determinant
+    is the product of diagonal elements and the inverse follows from forward
+    substitution. Upper-triangular inputs are handled by transposition.
 
     Args:
         A: Array of shape `(..., 3, 3)` containing triangular matrices.
@@ -157,14 +160,33 @@ def triangular_3x3_det_and_inverse(
         # det = 18 (product of diagonals: 1*3*6)
         ```
     """
+    if not lower:
+        det, inv = triangular_3x3_det_and_inverse(jnp.swapaxes(A, -1, -2), lower=True)
+        return det, jnp.swapaxes(inv, -1, -2)
 
-    @vectorize(signature="(3,3)->(),(3,3)")
-    def inner(A: jax.Array) -> tuple[jax.Array, jax.Array]:
-        det = jnp.diag(A).prod()
-        inv = jax.scipy.linalg.solve_triangular(A, jnp.eye(3), lower=lower)
-        return det, inv
+    a = A[..., 0, 0]
+    b = A[..., 1, 0]
+    c = A[..., 1, 1]
+    d = A[..., 2, 0]
+    e = A[..., 2, 1]
+    f = A[..., 2, 2]
 
-    return inner(A)
+    det = a * c * f
+    m00, m11, m22 = 1.0 / a, 1.0 / c, 1.0 / f
+    m10 = -b / (a * c)
+    m21 = -e / (c * f)
+    m20 = (e * b - c * d) / (a * c * f)
+
+    zero = jnp.zeros_like(a)
+    inv = jnp.stack(
+        [
+            jnp.stack([m00, zero, zero], axis=-1),
+            jnp.stack([m10, m11, zero], axis=-1),
+            jnp.stack([m20, m21, m22], axis=-1),
+        ],
+        axis=-2,
+    )
+    return det, inv
 
 
 def triangular_3x3_from_tril(tril: Array) -> Array:
@@ -215,6 +237,75 @@ def _ddlog2(x: Array, y: Array, z: Array) -> Array:
     return jnp.where(diff == 0.0, confluent, generic)
 
 
+def _ddexp(x: Array, y: Array) -> Array:
+    """First divided difference of ``exp``: ``(exp x - exp y) / (x - y)``,
+    with the confluent limit ``exp x`` as ``y -> x``. Gradient-safe at ``x == y``."""
+    diff = x - y
+    safe = jnp.where(diff == 0.0, 1.0, diff)
+    return jnp.where(diff == 0.0, jnp.exp(x), (jnp.exp(x) - jnp.exp(y)) / safe)
+
+
+def _ddexp2(x: Array, y: Array, z: Array) -> Array:
+    """Second divided difference of ``exp`` (symmetric in its arguments), with
+    confluent limits when the outer pair or all three coincide."""
+    diff = x - z
+    safe = jnp.where(diff == 0.0, 1.0, diff)
+    generic = (_ddexp(x, y) - _ddexp(y, z)) / safe
+    # x == z: by symmetry exp[x, y, x] = exp[x, x, y] = (exp x - exp[x, y]) / (x - y),
+    # whose own y -> x limit is f''(x) / 2 = exp(x) / 2.
+    diff_xy = x - y
+    safe_xy = jnp.where(diff_xy == 0.0, 1.0, diff_xy)
+    confluent = jnp.where(
+        diff_xy == 0.0, 0.5 * jnp.exp(x), (jnp.exp(x) - _ddexp(x, y)) / safe_xy
+    )
+    return jnp.where(diff == 0.0, confluent, generic)
+
+
+@jit(static_argnames=("lower",))
+def triangular_3x3_expm(A: Array, *, lower: bool = True) -> Array:
+    r"""Matrix exponential of triangular 3×3 matrices.
+
+    Closed form from the fact that ``B`` and ``A = expm(B)`` commute: the diagonal
+    of ``A`` is ``exp`` of ``B``'s diagonal, and the off-diagonal couplings are
+    divided differences of ``exp`` over the diagonal entries. Using divided
+    differences keeps repeated diagonal entries (e.g. cubic / tetragonal cells)
+    well-conditioned.
+
+    Real and gradient-safe inverse of
+    [triangular_3x3_logm][kups.core.utils.math.triangular_3x3_logm]; agrees with
+    ``jax.scipy.linalg.expm`` on triangular matrices but avoids its Padé
+    scaling-and-squaring iteration.
+
+    Args:
+        A: Array of shape `(..., 3, 3)` containing triangular matrices.
+        lower: Whether matrices are lower (True) or upper (False) triangular.
+
+    Returns:
+        Array of shape `(..., 3, 3)` containing the triangular exponentials.
+    """
+    M = A if lower else jnp.swapaxes(A, -1, -2)
+    d0, d1, d2 = M[..., 0, 0], M[..., 1, 1], M[..., 2, 2]
+    a, b, c = M[..., 1, 0], M[..., 2, 0], M[..., 2, 1]
+    zero = jnp.zeros_like(d0)
+    out = jnp.stack(
+        [
+            jnp.stack([jnp.exp(d0), zero, zero], axis=-1),
+            jnp.stack([a * _ddexp(d0, d1), jnp.exp(d1), zero], axis=-1),
+            jnp.stack(
+                [
+                    b * _ddexp(d0, d2) + a * c * _ddexp2(d0, d1, d2),
+                    c * _ddexp(d1, d2),
+                    jnp.exp(d2),
+                ],
+                axis=-1,
+            ),
+        ],
+        axis=-2,
+    )
+    return out if lower else jnp.swapaxes(out, -1, -2)
+
+
+@jit(static_argnames=("lower",))
 def triangular_3x3_logm(A: Array, *, lower: bool = True) -> Array:
     r"""Principal matrix logarithm of triangular 3×3 matrices with positive diagonal.
 
@@ -331,6 +422,175 @@ def triangular_3x3_matmul(
     return inner(L, x)
 
 
+@runtime_checkable
+class SquareMatrix(Protocol):
+    @property
+    def array(self) -> Array:
+        """Underlying array of shape `(..., 3, 3)` representing the matrix."""
+        ...
+
+    @overload
+    def matmul(self, x: Array, *, side: MatmulSide | str = ...) -> Array: ...
+    @overload
+    def matmul(
+        self, x: SquareMatrix, *, side: MatmulSide | str = ...
+    ) -> SquareMatrix: ...
+    def matmul(
+        self, x: Array | SquareMatrix, *, side: MatmulSide | str = MatmulSide.RIGHT
+    ) -> Array | SquareMatrix:
+        """Matrix-vector or matrix-matrix multiplication.
+
+        Args:
+            x: Vector or matrix to multiply.
+            side: Multiplication side:
+                - `"right"`: Computes `x @ self`
+                - `"left"`: Computes `self @ x`
+
+        Returns:
+            Result of the multiplication.
+        """
+        ...
+
+    def det(self) -> Array:
+        """Compute the determinant of the matrix.
+
+        Returns:
+            Determinant as a scalar array.
+        """
+        ...
+
+    def inverse(self) -> SquareMatrix:
+        """Compute the inverse of the matrix.
+
+        Returns:
+            Inverse of the matrix.
+        """
+        ...
+
+    def scale(self, factor: Array) -> SquareMatrix:
+        """Scale the matrix by a given factor.
+
+        Args:
+            factor: Scalar factor to scale the matrix.
+
+        Returns:
+            Scaled matrix.
+        """
+        ...
+
+
+@dataclass
+class GeneralSquareMatrix:
+    array: Array
+
+    @overload
+    def matmul(self, x: Array, *, side: MatmulSide | str = ...) -> Array: ...
+    @overload
+    def matmul(
+        self, x: SquareMatrix, *, side: MatmulSide | str = ...
+    ) -> SquareMatrix: ...
+
+    def matmul(
+        self, x: Array | SquareMatrix, *, side: MatmulSide | str = MatmulSide.RIGHT
+    ) -> Array | SquareMatrix:
+        if isinstance(x, SquareMatrix):
+            # Matrix-matrix: RIGHT composes as ``self @ x`` so a DeformedFrame's
+            # ``base.matmul(deformation)`` evaluates to ``base @ deformation``.
+            product = (
+                x.array @ self.array
+                if side == MatmulSide.LEFT
+                else self.array @ x.array
+            )
+            return GeneralSquareMatrix(product)
+        return (
+            jnp.einsum("...ij,...j->...i", self.array, x)
+            if side == MatmulSide.LEFT
+            else jnp.einsum("...ji,...j->...i", self.array, x)
+        )
+
+    def det(self) -> Array:
+        return jnp.linalg.det(self.array)
+
+    def inverse(self) -> SquareMatrix:
+        return GeneralSquareMatrix(jnp.linalg.inv(self.array))
+
+    def scale(self, factor: Array) -> SquareMatrix:
+        return GeneralSquareMatrix(self.array * factor)
+
+
+@dataclass
+class LowerTriangularSquareMatrix(GeneralSquareMatrix):
+    array: Array
+
+    @overload
+    def matmul(self, x: Array, *, side: MatmulSide | str = ...) -> Array: ...
+    @overload
+    def matmul(
+        self, x: SquareMatrix, *, side: MatmulSide | str = ...
+    ) -> SquareMatrix: ...
+
+    @override
+    def matmul(
+        self, x: Array | SquareMatrix, *, side: MatmulSide | str = MatmulSide.RIGHT
+    ) -> Array | SquareMatrix:
+        if isinstance(x, SquareMatrix):
+            product = (
+                x.array @ self.array
+                if side == MatmulSide.LEFT
+                else self.array @ x.array
+            )
+            if isinstance(x, LowerTriangularSquareMatrix):
+                return LowerTriangularSquareMatrix(product)
+            return GeneralSquareMatrix(product)
+        return triangular_3x3_matmul(self.array, x, lower=True, side=side)
+
+    @override
+    def det(self) -> Array:
+        return jnp.prod(jnp.diagonal(self.array, axis1=-2, axis2=-1), axis=-1)
+
+    @override
+    def inverse(self) -> SquareMatrix:
+        _, inv = triangular_3x3_det_and_inverse(self.array, lower=True)
+        return LowerTriangularSquareMatrix(inv)
+
+
+@dataclass
+class DiagonalSquareMatrix(LowerTriangularSquareMatrix):
+    array: Array
+
+    @overload
+    def matmul(self, x: Array, *, side: MatmulSide | str = ...) -> Array: ...
+    @overload
+    def matmul(
+        self, x: SquareMatrix, *, side: MatmulSide | str = ...
+    ) -> SquareMatrix: ...
+
+    @override
+    def matmul(
+        self, x: Array | SquareMatrix, *, side: MatmulSide | str = MatmulSide.RIGHT
+    ) -> Array | SquareMatrix:
+        if isinstance(x, SquareMatrix):
+            product = (
+                x.array @ self.array
+                if side == MatmulSide.LEFT
+                else self.array @ x.array
+            )
+            if isinstance(x, DiagonalSquareMatrix):
+                return DiagonalSquareMatrix(product)
+            if isinstance(x, LowerTriangularSquareMatrix):
+                return LowerTriangularSquareMatrix(product)
+            return GeneralSquareMatrix(product)
+        # The diagonal matrix-vector product is side-invariant.
+        diag = jnp.diagonal(self.array, axis1=-2, axis2=-1)
+        return diag * x
+
+    @override
+    def inverse(self) -> SquareMatrix:
+        diag_inv = 1.0 / jnp.diagonal(self.array, axis1=-2, axis2=-1)
+        eye = jnp.eye(diag_inv.shape[-1], dtype=self.array.dtype)
+        return DiagonalSquareMatrix(diag_inv[..., None] * eye)
+
+
 @jit
 def solve_affine_ode(A: Array, b: Array, x0: Array, dt: Array | float) -> Array:
     r"""Solve the affine ODE $\dot{x} = A\,x + b$ exactly over $[0, \Delta t]$.
@@ -427,3 +687,9 @@ def next_higher_power(value: Array, base: Array | float = 2.0) -> Array:
     result = jnp.power(base, exponents)
     # Linear growth for base <= 1
     return jnp.where(base <= 1, value, result).astype(int)
+
+
+if TYPE_CHECKING:
+
+    def _(m: GeneralSquareMatrix) -> None:
+        __: SquareMatrix = m

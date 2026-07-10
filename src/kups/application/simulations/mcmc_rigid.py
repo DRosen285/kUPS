@@ -34,18 +34,31 @@ from kups.application.mcmc.data import (
     mcmc_state_from_config,
 )
 from kups.application.mcmc.logging import make_mcmc_logged_data
+from kups.application.observables.stress import molecular_virial_stress_from_state
+from kups.application.potential.classical.blocking import (
+    make_blocking_spheres_from_state,
+)
+from kups.application.potential.classical.ewald import (
+    make_ewald_from_state,
+)
+from kups.application.potential.classical.lennard_jones import (
+    global_lennard_jones_tail_correction_pressure_from_state,
+    make_lennard_jones_from_state,
+    make_lennard_jones_tail_correction_from_state,
+)
+from kups.application.potential.filter import POSITIONS_AND_CELL
 from kups.core.capacity import Capacity, FixedCapacity
 from kups.core.data import Buffered, Table, WithCache, WithIndices
 from kups.core.data.buffered import add_buffers, system_view
-from kups.core.data.index import unify_keys_by_cls
+from kups.core.data.index import Index, unify_keys_by_cls
 from kups.core.lens import bind, identity_lens, lens
 from kups.core.neighborlist import (
+    AdaptiveNeighborList,
     DenseNearestNeighborList,
     Edges,
     NeighborList,
     RefineMaskNeighborList,
     UniversalNeighborlistParameters,
-    adaptive_cutoff_neighborlist_from_state,
     neighborlist_changes,
 )
 from kups.core.parameter_scheduler import ParameterSchedulerState
@@ -85,27 +98,18 @@ from kups.mcmc.moves import (
 )
 from kups.mcmc.probability import make_muvt_probability_ratio
 from kups.observables.pressure import ideal_gas_pressure
-from kups.observables.stress import molecular_virial_stress_from_state
 from kups.potential.classical.blocking import (
     BlockingSpheresParameters,
-    make_blocking_spheres_from_state,
 )
 from kups.potential.classical.ewald import (
     EwaldCache,
     EwaldParameters,
-    make_ewald_from_state,
 )
 from kups.potential.classical.lennard_jones import (
     GlobalTailCorrectedLennardJonesParameters,
     MixingRule,
-    global_lennard_jones_tail_correction_pressure_from_state,
-    make_lennard_jones_from_state,
-    make_lennard_jones_tail_correction_from_state,
 )
-from kups.potential.common.energy import (
-    PositionAndCell,
-    position_and_cell_idx_view,
-)
+from kups.potential.common.geometry import PositionsAndCell
 
 jax.config.update("jax_compilation_cache_dir", "/tmp/jax_cache")
 jax.config.update("jax_enable_x64", True)
@@ -215,6 +219,31 @@ class MCMCState:
         )
 
 
+def _self_excluding(
+    particles: Table[ParticleId, MCMCParticles],
+    offset: int = 0,
+) -> Table[ParticleId, MCMCParticles]:
+    """Give every particle a unique exclusion group.
+
+    Used so a neighbor-list query keeps all geometric pairs (real exclusions are
+    applied later during refinement). ``offset`` shifts the group ids so the
+    proposed particles' groups stay disjoint from the current particles' groups
+    when both are combined in a single ``neighborlist_changes`` query; otherwise
+    a proposed atom and the current particle sharing the same group id would be
+    wrongly excluded.
+
+    Args:
+        particles: Particles to re-group.
+        offset: First group id to assign (default ``0``).
+
+    Returns:
+        The particles with each assigned its own exclusion group.
+    """
+    n = particles.size
+    self_group = Index.integer(jnp.arange(n) + offset, n=n + offset, label=GroupId)
+    return bind(particles, lambda p: p.data.group).set(self_group)
+
+
 @dataclass
 class MCMCStateUpdate:
     """Proposed MCMC state change with pre-computed neighbor lists.
@@ -265,10 +294,14 @@ class MCMCStateUpdate:
         particle_changes = WithIndices(proposal.particles.indices, new_particles)
         group_changes = WithIndices(proposal.groups.indices, new_groups)
 
+        # We don't want to exclude edges based on the group here and leave that for the refinement happening later.
         result = neighborlist_changes(
-            adaptive_cutoff_neighborlist_from_state(state, state.max_cutoff),
-            state.particles,
-            particle_changes,
+            AdaptiveNeighborList.from_state(state, state.max_cutoff),
+            _self_excluding(state.particles),
+            WithIndices(
+                particle_changes.indices,
+                _self_excluding(new_particles, offset=state.particles.size),
+            ),
             state.systems,
             compaction=1.0,
         )
@@ -468,19 +501,17 @@ def make_guest_stress(
 ) -> StateProperty[MCMCState, Table[SystemId, StressResult]]:
     """Build guest-only stress tensor function from MCMCState."""
     state_lens = identity_lens(MCMCState)
-    potentials: list[Potential[MCMCState, PositionAndCell, EmptyType, Any]] = [
-        make_lennard_jones_from_state(
-            state_lens, compute_position_and_cell_gradients=True
-        ),
+    potentials: list[Potential[MCMCState, PositionsAndCell, EmptyType, Any]] = [
+        make_lennard_jones_from_state(state_lens, gradient=POSITIONS_AND_CELL),
         make_lennard_jones_tail_correction_from_state(
-            state_lens, compute_position_and_cell_gradients=True
+            state_lens, gradient=POSITIONS_AND_CELL
         ),
     ]
     if state.is_charged:
         potentials.append(
             make_ewald_from_state(
                 state_lens,
-                compute_position_and_cell_gradients=True,
+                gradient=POSITIONS_AND_CELL,
                 include_exclusion_mask=True,
             )
         )
@@ -490,14 +521,18 @@ def make_guest_stress(
         lens(
             lambda x: PotentialOut(
                 x.systems.map_data(lambda s: s.potential_energy),
-                PositionAndCell(
-                    x.particles.map_data(lambda p: p.position_gradients),
-                    x.systems.map_data(lambda s: s.cell_gradients),
+                PositionsAndCell(
+                    x.particles.set_data(x.particles.data.position_gradients),
+                    x.systems.set_data(x.systems.data.cell_gradients),
                 ),
                 EMPTY,
             )
         ),
-        position_and_cell_idx_view,
+        lambda x: PotentialOut(
+            x.systems.index,  # type: ignore
+            PositionsAndCell(x.particles.data.system, x.systems.index),  # type: ignore[arg-type]
+            EMPTY,
+        ),
     )
     propagator = PotentialAsPropagator(potential)
 

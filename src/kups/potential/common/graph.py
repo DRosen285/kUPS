@@ -36,7 +36,7 @@ from jax import Array
 
 from kups.core.cell import AnyPeriodicity
 from kups.core.data import Index, Table, WithIndices
-from kups.core.lens import View, bind
+from kups.core.lens import Lens, View, bind, lens
 from kups.core.neighborlist import Edges, EmptyNeighborList, NeighborList
 from kups.core.patch import Patch, Probe
 from kups.core.typing import (
@@ -51,6 +51,7 @@ from kups.core.typing import (
 )
 from kups.core.utils.jax import dataclass, field, jit
 from kups.potential.common.energy import Sum, SumComposer, Summand
+from kups.potential.common.geometry import Geometry, PositionsAndSystemIndex
 
 Params = TypeVar("Params", covariant=True)
 Part = TypeVar("Part", covariant=True, bound=HasPositionsAndSystemIndex)
@@ -244,7 +245,7 @@ class GraphConstructor[
     def __call__(
         self, state: State, patch: Ptch | None, old_graph: bool = False
     ) -> HyperGraph[P, S, Degree]:
-        lh = self.particles(state)
+        keys = self.particles(state)
         systems = self.systems(state)
 
         if patch is not None and self.probe is None:
@@ -257,19 +258,19 @@ class GraphConstructor[
 
         if patch is None:
             nnlist = self.neighborlist(state)
-            edges = nnlist(lh, systems)
+            edges = nnlist(keys, systems)
         else:
             assert self.probe is not None, "Expected probe to be set."
             probe = self.probe(state, patch)
             update = probe.particles
             indices = update.indices
             if not old_graph:
-                lh = lh.update(indices, update.data)
+                keys = keys.update(indices, update.data)
                 nnlist = probe.neighborlist_after
             else:
                 nnlist = probe.neighborlist_before
-            edges = nnlist(lh, systems, for_indices=indices)
-        return HyperGraph(lh, systems, edges)
+            edges = nnlist(keys, systems, queried_keys=indices)
+        return HyperGraph(keys, systems, edges)
 
 
 class GraphPotentialInput(NamedTuple, Generic[Params, Part, Sys, Degree]):
@@ -277,6 +278,28 @@ class GraphPotentialInput(NamedTuple, Generic[Params, Part, Sys, Degree]):
 
     parameters: Params
     graph: HyperGraph[Part, Sys, Degree]
+
+
+class IsGraphInput(Protocol):
+    """A potential input exposing a ``graph`` of particles and systems."""
+
+    @property
+    def graph(
+        self,
+    ) -> PointCloud[HasPositionsAndSystemIndex, HasCell[AnyPeriodicity]]: ...
+
+
+def _graph_geometry(inp: IsGraphInput) -> Geometry:
+    return Geometry(
+        inp.graph.particles.map_data(
+            lambda p: PositionsAndSystemIndex(p.positions, p.system)
+        ),
+        inp.graph.systems.map_data(lambda s: s.cell),
+    )
+
+
+GRAPH_GEOMETRY: Lens[IsGraphInput, Geometry] = lens(_graph_geometry)
+"""Adapter from a graph-bearing potential input to ``Geometry``."""
 
 
 @dataclass

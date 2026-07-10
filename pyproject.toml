@@ -1,6 +1,6 @@
 [project]
 name = "kups"
-version = "1.0.2"
+version = "1.0.3"
 description = "A toolkit for building high-performance molecular simulations on JAX."
 readme = "README.md"
 authors = [
@@ -57,6 +57,8 @@ dependencies = [
     "msgpack>=1.1.2",
     "nanoargs>=0.1.1",
     "slub>=0.1.1",
+    "matplotlib>=3.10.5",   # python 3.14 support - ASE depends on matplotlib
+    "hdf5plugin>=6.0.0",
 ]
 
 [project.optional-dependencies]
@@ -72,13 +74,10 @@ issues = "https://github.com/cusp-ai-oss/kups/issues"
 documentation = "https://cusp-ai-oss.github.io/kUPS/"
 
 [project.scripts]
-kups_md_mlff = "kups.application.simulations.md_mlff:main"
-kups_relax_mlff = "kups.application.simulations.relax_mlff:main"
-kups_relax_torch = "kups.application.simulations.relax_torch:main"
+kups_md = "kups.application.simulations.md:main"
+kups_relax = "kups.application.simulations.relax:main"
 kups_mcmc_rigid = "kups.application.simulations.mcmc_rigid:main"
 kups_mcmc_widom = "kups.application.simulations.mcmc_widom:main"
-kups_md_lj = "kups.application.simulations.md_lj:main"
-kups_relax_lj = "kups.application.simulations.relax_lj:main"
 
 [build-system]
 requires = ["hatchling"]
@@ -93,7 +92,6 @@ include = ["/src", "/LICENSE", "/README.md", "/pyproject.toml"]
 [dependency-groups]
 cuda = ["jax[cuda]>=0.7.2; sys_platform == 'linux'"]
 notebook = [
-    "matplotlib>=3.10.1",
     "ipywidgets>=8.1.7",
     "ipykernel>=6.29.5",
     "ipympl>=0.9.7",
@@ -127,6 +125,7 @@ conflicts = [[{ extra = "uma" }, { extra = "mace" }]]
 [tool.pytest_env]
 JAX_ENABLE_X64 = "True"
 JAX_PLATFORMS = { value = "cpu", "skip_if_set" = true }
+JAX_DISABLE_MOST_OPTIMIZATIONS = { value = "True", "skip_if_set" = true }
 
 [tool.pytest.ini_options]
 addopts = "-n auto --durations=10 --dist loadfile -v --color=yes --cov=kups"

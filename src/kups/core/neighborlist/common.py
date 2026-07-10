@@ -8,17 +8,16 @@ Contains:
 - ``num_cells`` — per-axis spatial bin counts (used by the cell-list
   selector and by ``parameters.estimate``).
 - ``Candidates`` — private intermediate struct used inside individual
-  selector algorithms while raw ``(lhs, rhs)`` index arrays are being built.
-  Not the pipeline carrier (see
+  selector algorithms while raw ``(key_idx, query_idx)`` index arrays are being
+  built. Not the pipeline carrier (see
   [`CandidateBatch`][kups.core.neighborlist.types.CandidateBatch]).
-- ``candidate_image_counts`` — per-axis periodic-image multiplicity a cutoff
-  reaches (the replication factor); used by ``_get_candidate_images`` and by
-  ``parameters.estimate``.
+- ``candidate_image_counts`` — per-axis periodic-image window width a cutoff
+  reaches; used by ``_get_candidate_images`` and by ``parameters.estimate``.
 - ``_generate_image_offsets``, ``_get_candidate_images`` — image-expansion
-  primitives.
+  primitives (per-pair anchored windows).
 - ``replicate_for_images`` — adapts raw ``Candidates`` into a
   ``CandidateBatch`` with shifts and ``is_minimum_image`` set, replicating
-  per image multiplicity when ``cutoff > perp/2``.
+  each pair across its anchored image window when ``cutoff > perp/2``.
 - ``make_batch_with_mic`` — pack raw candidates with minimum-image shifts
   and ``is_minimum_image=all-True`` (used by selectors that don't replicate).
 - ``real_distance_sq`` — squared real-space distance between candidate
@@ -69,64 +68,54 @@ class Candidates:
     ``make_batch_with_mic``) before returning.
     """
 
-    lhs: Index[ParticleId]
-    rhs: Index[ParticleId]
-
-
-def edge_rhs_table(ctx: PipelineContext) -> Table[ParticleId, NeighborListPoints]:
-    """Return the table addressed by the second edge column."""
-    return ctx.rh if ctx.rh is not None else ctx.lh
-
-
-def query_table(ctx: PipelineContext) -> Table[ParticleId, NeighborListPoints]:
-    """Return the table used to enumerate rhs/query candidates.
-
-    ``rh`` is reserved for true bipartite calls. ``for_indices`` selects a
-    self-graph update subset from ``lh`` and is lifted back to ``lh`` index
-    space before masks and compaction see the batch.
-    """
-    if ctx.rh is not None:
-        return ctx.rh
-    if ctx.for_indices is None:
-        return ctx.lh
-    return ctx.lh.subset(Index(ctx.lh.keys, ctx.for_indices))
+    key_idx: Index[ParticleId]
+    query_idx: Index[ParticleId]
 
 
 def lift_query_candidates(candidates: Candidates, ctx: PipelineContext) -> Candidates:
-    """Convert query-local self-update candidates to ``ctx.lh`` positions."""
-    if ctx.for_indices is None:
+    """Convert query-local self-update candidates to ``ctx.keys`` positions."""
+    if ctx.queried_keys is None:
         return candidates
-    oob = ctx.lh.size
-    rhs = ctx.for_indices.at[candidates.rhs.indices].get(mode="fill", fill_value=oob)
-    return Candidates(lhs=candidates.lhs, rhs=Index(ctx.lh.keys, rhs))
+    oob = ctx.keys.size
+    query_idx = ctx.queried_keys.at[candidates.query_idx.indices].get(
+        mode="fill", fill_value=oob
+    )
+    return Candidates(
+        key_idx=candidates.key_idx, query_idx=Index(ctx.keys.keys, query_idx)
+    )
 
 
 def _generate_image_offsets(images: jax.Array, out_size: Capacity[int]) -> jax.Array:
-    """Generate centered coordinate grids from odd dimension specifications.
+    """Generate 0-based coordinate ramps from per-row window widths.
+
+    Each row of ``images`` gives a per-axis width; the output enumerates that
+    axis-aligned window as coordinates in ``{0 .. width - 1}``, the center
+    element ``(width - 1) // 2`` emitted first per block (so the row closest to
+    the minimum image leads, giving a stable tie-break downstream).
 
     Args:
-        images: Array of shape (n, 3) containing odd numbers.
+        images: Array of shape (n, 3) of per-axis window widths (>= 1).
         out_size: Total number of output rows (sum of products of each row in images).
 
     Returns:
-        Array of shape (m, 3) with centered coordinates.
+        Array of shape (m, 3) with 0-based window coordinates.
 
     Example:
         ```python
         images = jnp.array([[3, 3, 1], [1, 1, 1]])
         out_size = FixedCapacity(10)  # 3*3*1 + 1*1*1 = 10
         coords = _generate_image_offsets(images, out_size)
-        # First 9 rows (3x3x1 grid centered at origin, starting with [0,0,0]):
-        # [[ 0,  0, 0],  # center first
-        #  [ 1,  0, 0],
-        #  [-1,  1, 0],
-        #  [ 0,  1, 0],
-        #  [ 1,  1, 0],
-        #  [-1, -1, 0],
-        #  [ 0, -1, 0],
-        #  [ 1, -1, 0],
-        #  [-1,  0, 0]]
-        # Last 1 row (1x1x1 grid):
+        # First 9 rows (3x3x1 window, center (1,1,0) first):
+        # [[1, 1, 0],  # center first
+        #  [2, 1, 0],
+        #  [0, 2, 0],
+        #  [1, 2, 0],
+        #  [2, 2, 0],
+        #  [0, 0, 0],
+        #  [1, 0, 0],
+        #  [2, 0, 0],
+        #  [0, 1, 0]]
+        # Last 1 row (1x1x1 window):
         # [[0, 0, 0]]
         ```
     """
@@ -147,7 +136,7 @@ def _generate_image_offsets(images: jax.Array, out_size: Capacity[int]) -> jax.A
     a = dims[:, 0]
     half = (dims - 1) // 2
 
-    # Shift indices so that [0,0,0] (the center) comes first
+    # Shift indices so the window center comes first
     center_flat = half[:, 0] + half[:, 1] * a + half[:, 2] * ab
     shifted = (local_indices + center_flat) % counts[row_indices]
 
@@ -155,87 +144,144 @@ def _generate_image_offsets(images: jax.Array, out_size: Capacity[int]) -> jax.A
     j = (shifted // a) % dims[:, 1]
     k = shifted // ab
 
-    # Center coordinates around origin by subtracting half the grid dimensions
-    coords = jnp.stack([i, j, k], axis=1)
-    return coords - half
+    return jnp.stack([i, j, k], axis=1)
 
 
 def candidate_image_counts(cells: Cell[AnyPeriodicity], cutoffs: Array) -> Array:
-    """Return per-system, per-axis image counts for candidate replication.
+    """Return per-system, per-axis periodic-image window widths.
 
-    Periodic axes covered by the minimum-image convention use one image. Wider
-    periodic cutoffs use a symmetric integer-shift stencil; open axes and
-    non-finite cutoff/height ratios use one image.
+    Each periodic axis needs ``ceil(2 * cutoff / perpendicular_length)``
+    consecutive integer shifts -- the tight count of lattice planes a sphere of
+    radius ``cutoff`` can reach along that axis under the strict ``< cutoff``
+    distance mask (the max number of integers in an open interval of that
+    width). At ``ratio <= 0.5`` this collapses to one image, recovering the
+    minimum-image convention. Open axes and non-finite ratios use one image.
+    ``perpendicular_lengths`` is the correct per-axis measure for arbitrary
+    skew (it equals ``1 / |column of inverse_vectors|``).
     """
     ratio = cutoffs[..., None] / cells.perpendicular_lengths
-    images = jnp.where(
-        ratio <= 0.5,
-        1,
-        2 * jnp.ceil(ratio).astype(int) + 1,
-    )
+    images = jnp.maximum(jnp.ceil(2 * ratio), 1).astype(int)
     images = jnp.where(jnp.isfinite(ratio), images, 1)
     return jnp.where(jnp.array(cells.periodic), images, 1)
 
 
 def _get_candidate_images(
     candidates: Candidates,
-    lh: Table[ParticleId, NeighborListPoints],
+    keys: Table[ParticleId, NeighborListPoints],
+    queries: Table[ParticleId, NeighborListPoints],
     systems: Table[SystemId, NeighborListSystems],
     cutoffs: Array,
     out_size: Capacity[int],
-) -> tuple[Array, Array, Array]:
+) -> tuple[Array, Array]:
+    """Replicate each candidate across its periodic-image window.
+
+    Returns ``(idx, offsets)``: ``idx`` maps each replicated row back to its
+    original candidate; ``offsets`` are integer fractional shifts. Each
+    candidate's window is a per-axis run of ``candidate_image_counts``
+    consecutive shifts anchored at ``ceil(separation - cutoff/perp)``, which
+    brackets every image of the pair within ``cutoff`` (the reciprocal-projection
+    bound ``|separation_i - n_i| <= cutoff / perpendicular_length_i``). When no
+    system needs replication the result collapses to one zero-shift copy per
+    candidate.
+    """
     cells = systems.data.cell
     images = candidate_image_counts(cells, cutoffs)
     images_per_sys = jnp.prod(images, axis=-1).astype(int)
 
-    cand_sys_ids = lh.data.system.indices[candidates.lhs.indices]
+    cand_sys_ids = keys.data.system.indices[candidates.key_idx.indices]
     cand_per_sys = jnp.bincount(cand_sys_ids, length=systems.size)
     total_cand = jnp.vdot(cand_per_sys, images_per_sys)
     out_size = out_size.generate_assertion(total_cand)
-    num_cands = candidates.lhs.size
+    num_cands = candidates.key_idx.size
     if out_size.size <= num_cands:
-        offset = jnp.zeros((num_cands, 3), dtype=lh.data.positions.dtype)
-        idx = jnp.arange(num_cands)
-        return idx, offset, jnp.zeros((num_cands,), dtype=bool)
+        offset = jnp.zeros((num_cands, 3), dtype=keys.data.positions.dtype)
+        return jnp.arange(num_cands), offset
 
-    offsets = _generate_image_offsets(images[cand_sys_ids], out_size)
-    images_per_particle = images_per_sys[cand_sys_ids]
+    window = _generate_image_offsets(images[cand_sys_ids], out_size)
     idx = jnp.arange(num_cands + 1).repeat(
-        jnp.pad(images_per_particle, (0, 1)),
+        jnp.pad(images_per_sys[cand_sys_ids], (0, 1)),
         total_repeat_length=out_size.size,
     )
-    has_been_replicated = (
-        (images_per_particle > 1).at[idx].get(mode="fill", fill_value=False)
+    ratio = cutoffs[cand_sys_ids][..., None] / cells.perpendicular_lengths[cand_sys_ids]
+    separation = (
+        keys.data.positions[candidates.key_idx.indices]
+        - queries.data.positions[candidates.query_idx.indices]
     )
-    return idx, offsets, has_been_replicated
+    # Anchor each window at ceil(separation - ratio) so it brackets every in-range
+    # image of the pair. Where the ratio is non-finite (infinite cutoff or
+    # degenerate axis) the window has width 1 and sits on the minimum image;
+    # non-periodic axes use no shift.
+    mic = cells.minimum_image_shifts(separation)
+    anchor = jnp.where(jnp.isfinite(ratio), jnp.ceil(separation - ratio), mic)
+    anchor = jnp.where(jnp.array(cells.periodic), anchor, 0).astype(int)
+    offsets = (window + anchor.at[idx].get(mode="fill", fill_value=0)).astype(
+        keys.data.positions.dtype
+    )
+    return idx, offsets
 
 
 def _minimum_image_shifts(
     candidates: Candidates,
-    lh: Table[ParticleId, NeighborListPoints],
-    rh: Table[ParticleId, NeighborListPoints],
+    keys: Table[ParticleId, NeighborListPoints],
+    queries: Table[ParticleId, NeighborListPoints],
     systems: Table[SystemId, NeighborListSystems],
 ) -> Array:
     """Compute minimum-image fractional shifts for each candidate pair."""
     deltas = (
-        lh.data.positions[candidates.lhs.indices]
-        - rh.data.positions[candidates.rhs.indices]
+        keys.data.positions[candidates.key_idx.indices]
+        - queries.data.positions[candidates.query_idx.indices]
     )
     return systems.data.cell.minimum_image_shifts(deltas)
 
 
+def _minimum_image_mask(
+    replicated: Candidates,
+    offsets: Array,
+    idx: Array,
+    keys: Table[ParticleId, NeighborListPoints],
+    queries: Table[ParticleId, NeighborListPoints],
+    systems: Table[SystemId, NeighborListSystems],
+    num_candidates: int,
+) -> Array:
+    """Flag the closest periodic image of each candidate (one ``True`` per pair).
+
+    Marks, per original candidate, the replicated copy with the smallest real
+    distance via a segment argmin. This is the exact minimum image even on skewed
+    cells, where round-based shifts can pick the wrong copy. Distance ties resolve
+    to the first emitted (window center) copy.
+    """
+    frames = systems.map_data(lambda s: s.cell.frame.materialize())
+    key_points = keys[replicated.key_idx]
+    dist_sq = real_distance_sq(
+        key_points.positions,
+        queries[replicated.query_idx].positions,
+        frames[key_points.system],
+        offsets,
+    )
+    num_segments = num_candidates + 1
+    seg_min = jax.ops.segment_min(dist_sq, idx, num_segments=num_segments)
+    rows = jnp.arange(dist_sq.shape[0])
+    first = jax.ops.segment_min(
+        jnp.where(dist_sq == seg_min[idx], rows, dist_sq.shape[0]),
+        idx,
+        num_segments=num_segments,
+    )
+    # idx == num_candidates marks sentinel padding rows; never flag those.
+    return (rows == first[idx]) & (idx < num_candidates)
+
+
 def make_batch_with_mic(
     candidates: Candidates,
-    lh: Table[ParticleId, NeighborListPoints],
-    rh: Table[ParticleId, NeighborListPoints],
+    keys: Table[ParticleId, NeighborListPoints],
+    queries: Table[ParticleId, NeighborListPoints],
     systems: Table[SystemId, NeighborListSystems],
 ) -> CandidateBatch[Literal[2]]:
     """Pack raw candidates with minimum-image shifts; ``is_minimum_image=all-True``."""
-    min_shifts = _minimum_image_shifts(candidates, lh, rh, systems)
+    min_shifts = _minimum_image_shifts(candidates, keys, queries, systems)
     return candidates_to_batch(
         candidates,
         min_shifts,
-        jnp.ones((candidates.lhs.size,), dtype=bool),
+        jnp.ones((candidates.key_idx.size,), dtype=bool),
     )
 
 
@@ -245,40 +291,45 @@ def candidates_to_batch(
     is_minimum_image: Array,
 ) -> CandidateBatch[Literal[2]]:
     """Pack ``(candidates, flat shifts, is_min)`` into a ``CandidateBatch[2]``."""
-    indices_2d = jnp.stack([candidates.lhs.indices, candidates.rhs.indices], axis=-1)
+    indices_2d = jnp.stack(
+        [candidates.key_idx.indices, candidates.query_idx.indices], axis=-1
+    )
     edges: Edges[Literal[2]] = Edges(
-        Index(candidates.lhs.keys, indices_2d),
+        Index(candidates.key_idx.keys, indices_2d),
         jnp.expand_dims(shifts, axis=-2),
     )
     return CandidateBatch(
         edges=edges,
         is_minimum_image=is_minimum_image,
-        rhs_keys=candidates.rhs.keys,
+        query_keys=candidates.query_idx.keys,
     )
 
 
 def replicate_for_images(
     candidates: Candidates,
-    lh: Table[ParticleId, NeighborListPoints],
-    rh: Table[ParticleId, NeighborListPoints],
+    keys: Table[ParticleId, NeighborListPoints],
+    queries: Table[ParticleId, NeighborListPoints],
     systems: Table[SystemId, NeighborListSystems],
     cutoffs: Table[SystemId, Array],
     max_image_candidates: Capacity[int] | None,
 ) -> CandidateBatch[Literal[2]]:
-    """Replicate candidates by image multiplicity, attaching shifts and is-min flag.
+    """Replicate candidates across their periodic-image windows.
 
     For each candidate pair:
-    - If ``max(cutoff[sys] / perp_axes) <= 0.5``: emit 1 copy with MIC shifts.
-    - Otherwise: emit per-image copies with replicated shifts; the
-      ``is_minimum_image`` flag is set per copy so ``ExclusionMask`` can keep
-      non-minimum image periodic copies of excluded pairs.
+    - If ``cutoff[sys] / perp_axes <= 0.5`` on every axis: emit 1 copy with MIC
+      shifts (the minimum image is the only image in range).
+    - Otherwise: emit the per-axis window of integer shifts anchored at the pair's
+      separation (see ``_get_candidate_images``); ``is_minimum_image`` flags the
+      closest copy per pair (via real-distance argmin) so ``ExclusionMask`` keeps
+      non-minimum image periodic copies of excluded pairs. Over-emitted copies are
+      pruned downstream by ``DistanceCutoffMask``.
 
     Args:
         candidates: Raw candidate pair indices.
-        lh, rh, systems: Pipeline tables (fractional coords).
+        keys, queries, systems: Pipeline tables (fractional coords).
         cutoffs: Per-system cutoff.
         max_image_candidates: Capacity for replicated-candidates buffer.
-            When ``None``, falls back to ``FixedCapacity(candidates.lhs.size)``
+            When ``None``, falls back to ``FixedCapacity(candidates.key_idx.size)``
             with an error message — pass an editable capacity if image
             replication is expected.
 
@@ -288,48 +339,47 @@ def replicate_for_images(
     cutoffs_t = Table.broadcast_to(cutoffs, systems)
     if max_image_candidates is None:
         max_image_candidates = FixedCapacity(
-            candidates.lhs.size,
+            candidates.key_idx.size,
             "Cutoff is larger than half the cell length, "
             "we need to generate additional images. "
             "Please provide a editable max_candidates.",
         )
 
-    idx, image_shifts, has_been_replicated = _get_candidate_images(
-        candidates, lh, systems, cutoffs_t.data, max_image_candidates
+    idx, offsets = _get_candidate_images(
+        candidates, keys, queries, systems, cutoffs_t.data, max_image_candidates
     )
-    min_shifts = _minimum_image_shifts(candidates, lh, rh, systems)
 
-    if idx.size == candidates.lhs.size:
+    if idx.size == candidates.key_idx.size:
         # No replication needed — MIC shifts cover everything.
+        min_shifts = _minimum_image_shifts(candidates, keys, queries, systems)
         return candidates_to_batch(
-            candidates, min_shifts, jnp.ones((candidates.lhs.size,), dtype=bool)
+            candidates, min_shifts, jnp.ones((candidates.key_idx.size,), dtype=bool)
         )
 
     replicated = bind(candidates).at(idx).get()
-    final_shifts = jnp.where(
-        has_been_replicated[:, None], image_shifts, min_shifts[idx]
+    is_min = _minimum_image_mask(
+        replicated, offsets, idx, keys, queries, systems, candidates.key_idx.size
     )
-    is_min = (min_shifts[idx] == final_shifts).all(axis=-1)
-    return candidates_to_batch(replicated, final_shifts, is_min)
+    return candidates_to_batch(replicated, offsets, is_min)
 
 
 def real_distance_sq(
-    lhs_positions: Array,
-    rhs_positions: Array,
+    key_positions: Array,
+    query_positions: Array,
     frames: MaterializedFrame,
     shifts: Array,
 ) -> Array:
     """Squared real-space distance between already-broadcast candidate pairs.
 
     Args:
-        lhs_positions: Fractional left endpoint positions, shape ``(n, 3)``.
-        rhs_positions: Fractional right endpoint positions, shape ``(n, 3)``.
-        frames: Materialized cell frames broadcast to the candidate lhs system.
+        key_positions: Fractional left endpoint positions, shape ``(n, 3)``.
+        query_positions: Fractional right endpoint positions, shape ``(n, 3)``.
+        frames: Materialized cell frames broadcast to the candidate key system.
         shifts: ``(n, 3)`` fractional shifts.
 
     Returns:
         ``(n,)`` array of squared distances in real coordinates.
     """
-    deltas = lhs_positions - rhs_positions - shifts
+    deltas = key_positions - query_positions - shifts
     real_deltas = frames.to_real(deltas)
     return jnp.einsum("...d,...d->...", real_deltas, real_deltas)

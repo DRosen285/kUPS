@@ -11,6 +11,7 @@ from kups.application.md.data import (
     MdRunConfig,
     MDSystems,
 )
+from kups.application.md.integrators import make_md_step_from_state
 from kups.application.md.logging import MDLoggedData
 from kups.application.utils.propagate import (
     make_cycle_function,
@@ -26,11 +27,13 @@ from kups.core.potential import (
     CachedPotential,
     EmptyType,
     MappedPotential,
+    MappedPotentialInput,
     Potential,
     PotentialAsPropagator,
     PotentialOut,
 )
 from kups.core.propagator import (
+    LoopPropagator,
     Propagator,
     ResetOnErrorPropagator,
     SequentialPropagator,
@@ -38,9 +41,8 @@ from kups.core.propagator import (
 )
 from kups.core.storage import HDF5StorageWriter
 from kups.core.typing import IsState, ParticleId, SystemId
-from kups.core.utils.functools import identity
 from kups.core.utils.jax import key_chain
-from kups.md.integrators import Integrator, make_md_step_from_state
+from kups.md.integrators import Integrator
 
 
 class IsMdGradients(Protocol):
@@ -70,6 +72,20 @@ class IsMdState(IsState[MDParticles, MDSystems], Protocol):
     def step(self) -> Array: ...
 
 
+def potential_map(
+    input: MappedPotentialInput[IsMdState, IsMdGradients, Any],
+) -> PotentialOut[tuple[Array, Cell[AnyPeriodicity]], EmptyType]:
+    """Map the full potential output to the specific gradients needed for MD."""
+    return PotentialOut(
+        input.potential_out.total_energies,
+        (
+            input.potential_out.gradients.positions.data,
+            input.potential_out.gradients.cell.data,
+        ),
+        EMPTY,
+    )
+
+
 def make_md_propagator[State: IsMdState, Grad: IsMdGradients](
     state_lens: Lens[State, State],
     integrator: Integrator,
@@ -85,9 +101,7 @@ def make_md_propagator[State: IsMdState, Grad: IsMdGradients](
     Returns:
         Propagator that advances the state by one MD step.
     """
-    mapped_potential = MappedPotential(
-        potential, lambda x: (x.positions.data, x.cell.data), identity
-    )
+    mapped_potential = MappedPotential(potential, potential_map)
     derivative_computation = PotentialAsPropagator(
         CachedPotential(
             mapped_potential,
@@ -134,16 +148,19 @@ def run_md[State: IsMdState](
         Final simulation state after production run.
     """
     chain = key_chain(key)
+    # Check assertions after each step during warmup cycles
     cycle_fn = make_cycle_function(propagator)
     logging.info("Warmup")
     state = run_warmup_cycles(next(chain), cycle_fn, state, config.num_warmup_steps)
 
     logging.info("Starting MD simulation")
+    # Each cycle fuses block_size steps into one dispatch and saves its final frame, so the
+    # trajectory keeps num_steps // block_size frames (block_size=1 = one step per cycle).
+    cycle_fn = make_cycle_function(LoopPropagator(propagator, config.block_size))
+    num_cycles = config.num_steps // config.block_size
     logger = CompositeLogger(
-        TqdmLogger(config.num_steps),
-        HDF5StorageWriter(config.out_file, MDLoggedData(), state, config.num_steps),
+        TqdmLogger(num_cycles),
+        HDF5StorageWriter(config.out_file, MDLoggedData(), state, num_cycles),
     )
-    state = run_simulation_cycles(
-        next(chain), cycle_fn, state, config.num_steps, logger
-    )
+    state = run_simulation_cycles(next(chain), cycle_fn, state, num_cycles, logger)
     return state

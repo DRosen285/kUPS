@@ -5,13 +5,17 @@
 
 import tempfile
 
+import h5py
+import hdf5plugin
 import jax
 import jax.numpy as jnp
 import numpy.testing as npt
 import pytest
 
+from kups.core.data import Table
 from kups.core.lens import view
 from kups.core.storage import (
+    Compression,
     EveryNStep,
     GroupReader,
     HDF5StorageReader,
@@ -19,6 +23,7 @@ from kups.core.storage import (
     Once,
     WriterGroupConfig,
 )
+from kups.core.typing import SystemId
 from kups.core.utils.jax import dataclass
 
 
@@ -171,8 +176,6 @@ class TestHDF5StorageWriter:
             for i in range(5):
                 writer.log(simple_state, i)
 
-        import h5py
-
         with h5py.File(temp_file, "r") as f:
             assert f.attrs["actual_steps"] == 5
 
@@ -231,6 +234,35 @@ class TestGroupReader:
             npt.assert_array_equal(group_reader[2]["pos"], simple_state.position + 2)
             npt.assert_array_equal(group_reader[-1]["pos"], simple_state.position + 9)
             assert group_reader[::2]["pos"].shape == (5, 3)
+
+    def test_read_chunked(self, simple_state: SimpleState, temp_file: str):
+        """read_chunked tiles the trajectory into fixed-size chunks with a partial tail."""
+        writer = HDF5StorageWriter(
+            temp_file,
+            WriterGroupConfig(
+                view=view(lambda s: {"pos": s.position}),
+                logging_frequency=EveryNStep(1),
+            ),
+            simple_state,
+            total_steps=10,
+        )
+        with writer:
+            for i in range(10):
+                state = SimpleState(
+                    position=simple_state.position + i,
+                    velocity=simple_state.velocity,
+                    energy=simple_state.energy,
+                )
+                writer.log(state, i)
+
+        with HDF5StorageReader(temp_file) as reader:
+            group_reader = reader.focus_group("group")
+            chunks = list(group_reader.read_chunked(4))
+            assert [c["pos"].shape[0] for c in chunks] == [4, 4, 2]
+            joined = jnp.concatenate([c["pos"] for c in chunks])
+            npt.assert_array_equal(joined, group_reader[:]["pos"])
+            with pytest.raises(AssertionError):
+                list(group_reader.read_chunked(0))
 
 
 class TestIntegration:
@@ -310,3 +342,246 @@ class TestIntegration:
 
             if os.path.exists(nested_path):
                 os.unlink(nested_path)
+
+
+def _array_dataset(group: h5py.Group) -> h5py.Dataset:
+    name = next(k for k in group.keys() if k.startswith("array"))
+    return group[name]  # type: ignore[return-value]
+
+
+def _filter_ids(ds: h5py.Dataset) -> list[int]:
+    """HDF5 filter ids applied to ``ds`` (e.g. ``1`` shuffle, ``32015`` zstd)."""
+    dcpl = ds.id.get_create_plist()
+    return [dcpl.get_filter(i)[0] for i in range(dcpl.get_nfilters())]
+
+
+class TestCompression:
+    def test_dataset_kwargs_sizing(self):
+        """Per-leaf chunk sizing: time-axis target, scalars uncompressed."""
+        c = Compression(target_chunk_bytes=1 << 20)
+        # Large per-frame array: chunk holds target_bytes // frame_bytes frames.
+        kw = c.dataset_kwargs((1000,), (1326, 3), itemsize=8)
+        assert kw["chunks"] == ((1 << 20) // (1326 * 3 * 8), 1326, 3)
+        # Default codec is zstd (via hdf5plugin) + byte-shuffle.
+        assert kw["shuffle"] is True
+        assert kw["compression"] == hdf5plugin.Zstd.filter_id
+        assert kw["compression_opts"] == (1,)
+        # Scalar-per-step: single chunk spanning the whole time axis.
+        assert c.dataset_kwargs((1000,), (), itemsize=8)["chunks"] == (1000,)
+        # Logged once (no time axis): one chunk spanning the whole array.
+        assert c.dataset_kwargs((), (4, 3), itemsize=8)["chunks"] == (4, 3)
+        # Rank-0 scalar: cannot chunk, so uncompressed.
+        assert c.dataset_kwargs((), (), itemsize=8) == {}
+
+    def test_gzip_has_level(self):
+        kw = Compression(codec="gzip", level=4).dataset_kwargs((10,), (5,), itemsize=8)
+        assert kw["compression"] == "gzip"
+        assert kw["compression_opts"] == 4
+
+    def test_lzf_has_no_level(self):
+        kw = Compression(codec="lzf").dataset_kwargs((10,), (5,), itemsize=8)
+        assert kw["compression"] == "lzf"
+        assert "compression_opts" not in kw
+
+    def test_roundtrip_and_filters_applied(self, temp_file: str):
+        """Default compression round-trips and lands zstd+shuffle+chunks on datasets."""
+        state = SimpleState(
+            position=jnp.zeros((64, 3)), velocity=jnp.zeros((64, 3)), energy=1.0
+        )
+        config = WriterGroupConfig(
+            view=view(lambda s: {"pos": s.position}),
+            logging_frequency=EveryNStep(1),
+        )  # default compression == Compression() (zstd + shuffle)
+        writer = HDF5StorageWriter(temp_file, config, state, total_steps=20)
+        with writer:
+            for i in range(20):
+                writer.log(SimpleState(state.position + i, state.velocity, 1.0), i)
+
+        with HDF5StorageReader(temp_file) as reader:
+            pos = reader.focus_group("group")[:]["pos"]
+            assert pos.shape == (20, 64, 3)
+            npt.assert_array_equal(pos[7], state.position + 7)
+
+        with h5py.File(temp_file, "r") as f:
+            ds = _array_dataset(f["group"])  # type: ignore[arg-type]
+            assert hdf5plugin.Zstd.filter_id in _filter_ids(ds)
+            assert ds.shuffle is True
+            assert ds.chunks is not None and ds.chunks[0] >= 1
+
+    def test_compression_none_is_contiguous(
+        self, simple_state: SimpleState, temp_file: str
+    ):
+        config = WriterGroupConfig(
+            view=view(lambda s: {"pos": s.position}),
+            logging_frequency=EveryNStep(1),
+            compression=None,
+        )
+        writer = HDF5StorageWriter(temp_file, config, simple_state, total_steps=5)
+        with writer:
+            for i in range(5):
+                writer.log(simple_state, i)
+
+        with h5py.File(temp_file, "r") as f:
+            ds = _array_dataset(f["group"])  # type: ignore[arg-type]
+            assert ds.compression is None
+            assert ds.chunks is None
+
+
+class TestAutoBatching:
+    def test_auto_batch_size_property(self, temp_file: str):
+        """GroupWriters.batch_size derives from datasets + compression."""
+        from kups.core.storage import _DEFAULT_CHUNK_BYTES, _MAX_AUTO_BATCH
+
+        # Frame large enough that the chunk-fitting formula binds below the cap.
+        n = 20_000
+        state = SimpleState(
+            position=jnp.zeros((n,)), velocity=jnp.zeros((1,)), energy=0.0
+        )
+        expected = _DEFAULT_CHUNK_BYTES // (state.position.dtype.itemsize * n)
+        assert 1 < expected < _MAX_AUTO_BATCH
+
+        # Large per-frame leaf: the chunk-fitting formula binds.
+        cfg = WriterGroupConfig(view(lambda s: {"p": s.position}), EveryNStep(1))
+        with HDF5StorageWriter(temp_file, cfg, state, total_steps=2000) as w:
+            assert w._group_writers[0].batch_size == expected
+
+        # Tiny per-frame leaf: the cap binds.
+        cfg = WriterGroupConfig(view(lambda s: {"e": s.velocity}), EveryNStep(1))
+        with HDF5StorageWriter(temp_file, cfg, state, total_steps=2000) as w:
+            assert w._group_writers[0].batch_size == _MAX_AUTO_BATCH
+
+        # Logged once (no time axis): no batching.
+        cfg = WriterGroupConfig(view(lambda s: {"p": s.position}), Once())
+        with HDF5StorageWriter(temp_file, cfg, state, total_steps=2000) as w:
+            assert w._group_writers[0].batch_size == 1
+
+    def test_auto_batched_roundtrip_multiblock(self, temp_file: str):
+        """Large frames force a small auto batch -> multiple blocks + a partial tail."""
+        n = 60_000  # frame is a big fraction of the 1 MiB target -> batch < num_steps
+        state = SimpleState(
+            position=jnp.zeros((n,)), velocity=jnp.zeros((1,)), energy=0.0
+        )
+        config = WriterGroupConfig(
+            view=view(lambda s: {"pos": s.position}),
+            logging_frequency=EveryNStep(1),
+        )
+        writer = HDF5StorageWriter(temp_file, config, state, total_steps=10)
+        with writer:
+            for i in range(10):
+                writer.log(SimpleState(state.position + i, state.velocity, 0.0), i)
+
+        with HDF5StorageReader(temp_file) as reader:
+            pos = reader.focus_group("group")[:]["pos"]
+            assert pos.shape == (10, n)
+            for i in (0, 4, 9):
+                npt.assert_array_equal(pos[i], state.position + i)
+
+    def test_auto_handles_mixed_once_and_every_n(self, temp_file: str):
+        """Auto batching coexists with a Once group (single Ellipsis-indexed write)."""
+        state = SimpleState(
+            position=jnp.zeros((3,)), velocity=jnp.zeros((3,)), energy=0.0
+        )
+        config = {
+            "traj": WriterGroupConfig(
+                view=view(lambda s: {"pos": s.position}),
+                logging_frequency=EveryNStep(1),
+            ),
+            "init": WriterGroupConfig(
+                view=view(lambda s: {"pos": s.position}),
+                logging_frequency=Once(),
+            ),
+        }
+        writer = HDF5StorageWriter(temp_file, config, state, total_steps=7)
+        with writer:
+            for i in range(7):
+                writer.log(SimpleState(state.position + i, state.velocity, 0.0), i)
+
+        with HDF5StorageReader(temp_file) as reader:
+            traj = reader.focus_group("group['traj']")[:]["pos"]
+            assert traj.shape == (7, 3)
+            npt.assert_array_equal(traj[6], state.position + 6)
+            init = reader.focus_group("group['init']")[...]["pos"]
+            npt.assert_array_equal(init, state.position)
+
+
+@dataclass
+class _Row:
+    energy: jax.Array
+    force: jax.Array
+
+
+@dataclass
+class _StepStore:
+    systems: Table[SystemId, _Row]
+    volume: jax.Array
+
+
+@dataclass
+class _SelState:
+    step: _StepStore
+
+
+def _make_sel_state(n_systems: int, i: int) -> _SelState:
+    keys = tuple(SystemId(s) for s in range(n_systems))
+    base = jnp.arange(n_systems, dtype=jnp.float64)
+    systems = Table(keys, _Row(energy=base + i, force=base * 0.1 + i))
+    return _SelState(step=_StepStore(systems=systems, volume=base + 10.0 + i))
+
+
+class TestFieldSelection:
+    """Selective (`select=`) reads of single fields and sub-trees."""
+
+    def test_select_field_and_subtree(self, temp_file: str):
+        """A lens reads only its field; matches the corresponding whole-group read."""
+        n_systems, n_steps = 3, 10
+        config = WriterGroupConfig(
+            view=view(lambda s: s.step), logging_frequency=EveryNStep(1)
+        )
+        writer = HDF5StorageWriter(
+            temp_file, config, _make_sel_state(n_systems, 0), total_steps=n_steps
+        )
+        with writer:
+            for i in range(n_steps):
+                writer.log(_make_sel_state(n_systems, i), i)
+
+        with HDF5StorageReader(temp_file) as reader:
+            g = reader.focus_group("group")
+            full = g[:]
+
+            # Single leaf: returns just that array.
+            energy = g.read(select=lambda d: d.systems.data.energy)
+            assert energy.shape == (n_steps, n_systems)
+            npt.assert_array_equal(energy, full.systems.data.energy)
+
+            # Sub-tree: returns the row struct with only its leaves.
+            row = g.read(select=lambda d: d.systems.data)
+            npt.assert_array_equal(row.force, full.systems.data.force)
+
+            # Selecting a Table preserves its static keys.
+            systems = g.read(select=lambda d: d.systems)
+            assert systems.keys == tuple(SystemId(s) for s in range(n_systems))
+            npt.assert_array_equal(systems.data.energy, full.systems.data.energy)
+
+            # Final-frame field read (relaxation-style access).
+            last = g.read(n_steps - 1, select=lambda d: d.systems.data.energy)
+            npt.assert_array_equal(last, full.systems.data.energy[n_steps - 1])
+
+    def test_select_chunked(self, temp_file: str):
+        """Chunked field reads tile back into the full single-field series."""
+        n_systems, n_steps = 2, 10
+        config = WriterGroupConfig(
+            view=view(lambda s: s.step), logging_frequency=EveryNStep(1)
+        )
+        writer = HDF5StorageWriter(
+            temp_file, config, _make_sel_state(n_systems, 0), total_steps=n_steps
+        )
+        with writer:
+            for i in range(n_steps):
+                writer.log(_make_sel_state(n_systems, i), i)
+
+        with HDF5StorageReader(temp_file) as reader:
+            g = reader.focus_group("group")
+            full_energy = g[:].systems.data.energy
+            chunks = list(g.read_chunked(4, select=lambda d: d.systems.data.energy))
+            assert [c.shape[0] for c in chunks] == [4, 4, 2]
+            npt.assert_array_equal(jnp.concatenate(chunks), full_energy)

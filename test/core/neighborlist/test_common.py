@@ -18,11 +18,9 @@ from kups.core.neighborlist.common import (
     _minimum_image_shifts,
     candidate_image_counts,
     candidates_to_batch,
-    edge_rhs_table,
     lift_query_candidates,
     make_batch_with_mic,
     num_cells,
-    query_table,
     real_distance_sq,
     replicate_for_images,
 )
@@ -58,16 +56,16 @@ class TestGenerateImageOffsets:
         coords = _generate_image_offsets(images, FixedCapacity(10))
         expected = np.array(
             [
-                [0, 0, 0],  # center first
+                [1, 1, 0],  # center first
+                [2, 1, 0],
+                [0, 2, 0],
+                [1, 2, 0],
+                [2, 2, 0],
+                [0, 0, 0],
                 [1, 0, 0],
-                [-1, 1, 0],
+                [2, 0, 0],
                 [0, 1, 0],
-                [1, 1, 0],
-                [-1, -1, 0],
-                [0, -1, 0],
-                [1, -1, 0],
-                [-1, 0, 0],
-                [0, 0, 0],  # second 1x1x1 grid
+                [0, 0, 0],  # second 1x1x1 window
             ]
         )
         npt.assert_array_equal(np.asarray(coords), expected)
@@ -81,20 +79,40 @@ class TestCandidateImageCounts:
         images = candidate_image_counts(systems.data.cell, jnp.array([2.0]))
         npt.assert_array_equal(np.asarray(images), np.array([[1, 1, 1]]))
 
-    def test_wide_cutoff_uses_symmetric_stencil(self):
-        # ratio = 0.8 -> 2*ceil(0.8)+1 = 3 images per axis.
+    def test_half_perpendicular_cutoff_uses_single_image(self):
+        # ratio exactly 0.5 (cutoff = perp/2): under the strict ``< cutoff``
+        # mask only the minimum image is in range, so one image per axis.
+        # ``ceil(2 * 0.5) = 1``; the closed-interval ``floor(2 * 0.5) + 1`` would
+        # wrongly emit 2, over-replicating into 8 copies per pair.
+        cell = PeriodicCell(TriclinicFrame.from_matrix(jnp.eye(3)[None] * 10.0))
+        systems, _ = make_systems(cell, jnp.array([5.0]))
+        images = candidate_image_counts(systems.data.cell, jnp.array([5.0]))
+        npt.assert_array_equal(np.asarray(images), np.array([[1, 1, 1]]))
+
+    def test_integer_ratio_boundary_uses_ceil(self):
+        # ratio exactly 1.0: open-interval count ``ceil(2 * 1.0) = 2``; the image
+        # at exactly the cutoff that ``floor(2 * 1.0) + 1 = 3`` would add is
+        # dropped by the strict mask.
+        cell = PeriodicCell(TriclinicFrame.from_matrix(jnp.eye(3)[None] * 1.0))
+        systems, _ = make_systems(cell, jnp.array([1.0]))
+        images = candidate_image_counts(systems.data.cell, jnp.array([1.0]))
+        npt.assert_array_equal(np.asarray(images), np.array([[2, 2, 2]]))
+
+    def test_wide_cutoff_uses_window_width(self):
+        # ratio = 0.8 -> ceil(2 * 0.8) = 2 images per axis.
         cell = PeriodicCell(TriclinicFrame.from_matrix(jnp.eye(3)[None] * 1.0))
         systems, _ = make_systems(cell, jnp.array([0.8]))
         images = candidate_image_counts(systems.data.cell, jnp.array([0.8]))
-        npt.assert_array_equal(np.asarray(images), np.array([[3, 3, 3]]))
+        npt.assert_array_equal(np.asarray(images), np.array([[2, 2, 2]]))
 
     def test_handles_nonfinite_ratios(self):
         class Cells:
             perpendicular_lengths = jnp.array([[0.0, 4.0, jnp.nan]])
             periodic = (True, True, True)
 
+        # ratio = [inf, 1.5, nan] -> [1, ceil(3), 1] = [1, 3, 1].
         images = candidate_image_counts(Cells(), jnp.array([6.0]))
-        npt.assert_array_equal(np.asarray(images), np.array([[1, 5, 1]]))
+        npt.assert_array_equal(np.asarray(images), np.array([[1, 3, 1]]))
 
 
 class TestGetCandidateImagesIsFinite:
@@ -104,8 +122,8 @@ class TestGetCandidateImagesIsFinite:
         lh = make_lh(jnp.zeros((1, 3)), jnp.array([0]))
         systems, _ = make_systems(cell, jnp.array([6.0]))
         candidates = Candidates(
-            lhs=Index(lh.keys, jnp.array([0])),
-            rhs=Index(lh.keys, jnp.array([0])),
+            key_idx=Index(lh.keys, jnp.array([0])),
+            query_idx=Index(lh.keys, jnp.array([0])),
         )
         return lh, systems, candidates
 
@@ -114,12 +132,11 @@ class TestGetCandidateImagesIsFinite:
         cell = PeriodicCell(TriclinicFrame(tril))
         assert float(cell.perpendicular_lengths[0, 0]) == 0.0
         lh, systems, candidates = self._minimal_inputs(cell)
-        idx, offsets, has_been_replicated = _get_candidate_images(
-            candidates, lh, systems, jnp.array([6.0]), FixedCapacity(8)
+        idx, offsets = _get_candidate_images(
+            candidates, lh, lh, systems, jnp.array([6.0]), FixedCapacity(8)
         )
         assert idx.shape[0] <= 8
         assert offsets.shape == (idx.shape[0], 3)
-        assert has_been_replicated.shape == (idx.shape[0],)
 
 
 def _shift_set(batch) -> set[tuple[int, int, int]]:
@@ -140,7 +157,8 @@ class TestReplicateForImages:
         lh = make_lh(jnp.array([p0, p1]), jnp.zeros(2, dtype=int))
         systems, _ = make_systems(cell, jnp.array([cutoff]))
         candidates = Candidates(
-            lhs=Index(lh.keys, jnp.array([0])), rhs=Index(lh.keys, jnp.array([1]))
+            key_idx=Index(lh.keys, jnp.array([0])),
+            query_idx=Index(lh.keys, jnp.array([1])),
         )
         return candidates, lh, systems
 
@@ -158,7 +176,7 @@ class TestReplicateForImages:
         npt.assert_array_equal(np.asarray(batch.edges.shifts), [[[-1.0, 0.0, 0.0]]])
 
     def test_replication_count_and_index_integrity(self):
-        # ratio 0.8 -> 3 images/axis -> 27 copies, every one of the same pair.
+        # ratio 0.8 -> floor(1.6)+1 = 2 images/axis -> 8 copies of the same pair.
         candidates, lh, systems = self._one_candidate(
             box=1.0, cutoff=0.8, p0=[0.0, 0.0, 0.0], p1=[0.3, 0.0, 0.0]
         )
@@ -168,15 +186,20 @@ class TestReplicateForImages:
             lh,
             systems,
             cutoff_table(jnp.array([0.8])),
-            FixedCapacity(27),
+            FixedCapacity(8),
         )
-        assert len(batch.edges) == 27
+        assert len(batch.edges) == 8
         npt.assert_array_equal(
-            np.asarray(batch.lh_idx.indices), np.zeros(27, dtype=int)
+            np.asarray(batch.key_idx.indices), np.zeros(8, dtype=int)
         )
-        npt.assert_array_equal(np.asarray(batch.rh_idx.indices), np.ones(27, dtype=int))
+        npt.assert_array_equal(
+            np.asarray(batch.query_idx.indices), np.ones(8, dtype=int)
+        )
 
-    def test_replication_spans_full_integer_stencil(self):
+    def test_replication_spans_anchored_window(self):
+        # separation f = [-0.3,0,0], ratio 0.8 -> anchor ceil(f-ratio) = [-1,0,0],
+        # width 2/axis -> the 2x2x2 window {-1,0} x {0,1} x {0,1}. It is a superset
+        # of the true in-range images {(-1,0,0),(0,0,0)}; the rest are distance-masked.
         candidates, lh, systems = self._one_candidate(
             box=1.0, cutoff=0.8, p0=[0.0, 0.0, 0.0], p1=[0.3, 0.0, 0.0]
         )
@@ -186,12 +209,11 @@ class TestReplicateForImages:
             lh,
             systems,
             cutoff_table(jnp.array([0.8])),
-            FixedCapacity(27),
+            FixedCapacity(8),
         )
-        expected = {
-            (i, j, k) for i in (-1, 0, 1) for j in (-1, 0, 1) for k in (-1, 0, 1)
-        }
+        expected = {(i, j, k) for i in (-1, 0) for j in (0, 1) for k in (0, 1)}
         assert _shift_set(batch) == expected
+        assert {(-1, 0, 0), (0, 0, 0)} <= _shift_set(batch)
 
     def test_minimum_image_flag_tracks_mic_when_nonzero(self):
         # Pair whose minimum image is the [-1,0,0] copy (delta = -0.8 -> round -1),
@@ -213,7 +235,7 @@ class TestReplicateForImages:
 
     def test_multi_system_replicates_per_system(self):
         # System 0 (box 10, cutoff 2): ratio 0.2 -> 1 copy. System 1 (box 1,
-        # cutoff 0.8): ratio 0.8 -> 27 copies. One call, mixed per-system depth.
+        # cutoff 0.8): ratio 0.8 -> 8 copies. One call, mixed per-system depth.
         systems, _ = systems_from_lvecs(
             jnp.stack([jnp.eye(3) * 10.0, jnp.eye(3) * 1.0]), jnp.array([2.0, 0.8])
         )
@@ -229,8 +251,8 @@ class TestReplicateForImages:
             jnp.array([0, 0, 1, 1]),
         )
         candidates = Candidates(
-            lhs=Index(lh.keys, jnp.array([0, 2])),
-            rhs=Index(lh.keys, jnp.array([1, 3])),
+            key_idx=Index(lh.keys, jnp.array([0, 2])),
+            query_idx=Index(lh.keys, jnp.array([1, 3])),
         )
         batch = replicate_for_images(
             candidates,
@@ -238,13 +260,16 @@ class TestReplicateForImages:
             lh,
             systems,
             cutoff_table(jnp.array([2.0, 0.8])),
-            FixedCapacity(28),
+            FixedCapacity(9),
         )
-        assert len(batch.edges) == 28
+        assert len(batch.edges) == 9
         # First row is the lone system-0 copy; the rest expand the system-1 pair.
-        assert (int(batch.lh_idx.indices[0]), int(batch.rh_idx.indices[0])) == (0, 1)
-        npt.assert_array_equal(np.asarray(batch.lh_idx.indices[1:]), np.full(27, 2))
-        npt.assert_array_equal(np.asarray(batch.rh_idx.indices[1:]), np.full(27, 3))
+        assert (int(batch.key_idx.indices[0]), int(batch.query_idx.indices[0])) == (
+            0,
+            1,
+        )
+        npt.assert_array_equal(np.asarray(batch.key_idx.indices[1:]), np.full(8, 2))
+        npt.assert_array_equal(np.asarray(batch.query_idx.indices[1:]), np.full(8, 3))
         # One minimum image per candidate: the system-0 copy plus system-1's.
         assert int(batch.is_minimum_image.sum()) == 2
         assert bool(batch.is_minimum_image[0])
@@ -258,13 +283,14 @@ class TestReplicateForImages:
         rh = make_lh(jnp.array([[0.9, 0.0, 0.0]]), jnp.zeros(1, dtype=int))
         systems, _ = make_systems(cell, jnp.array([2.0]))
         candidates = Candidates(
-            lhs=Index(lh.keys, jnp.array([0])), rhs=Index(rh.keys, jnp.array([0]))
+            key_idx=Index(lh.keys, jnp.array([0])),
+            query_idx=Index(rh.keys, jnp.array([0])),
         )
         batch = replicate_for_images(
             candidates, lh, rh, systems, cutoff_table(jnp.array([2.0])), None
         )
         npt.assert_array_equal(np.asarray(batch.edges.shifts), [[[-1.0, 0.0, 0.0]]])
-        assert batch.rhs_keys == rh.keys
+        assert batch.query_keys == rh.keys
 
     def test_missing_capacity_with_replication_needed_asserts(self):
         # max_image_candidates=None falls back to a non-growable capacity sized
@@ -288,8 +314,8 @@ class TestMakeBatchWithMic:
         lh = make_lh(positions, jnp.zeros(2, dtype=int))
         systems, _ = make_systems(cell, jnp.array([1.0]))
         candidates = Candidates(
-            lhs=Index(lh.keys, jnp.array([0])),
-            rhs=Index(lh.keys, jnp.array([1])),
+            key_idx=Index(lh.keys, jnp.array([0])),
+            query_idx=Index(lh.keys, jnp.array([1])),
         )
         batch = make_batch_with_mic(candidates, lh, lh, systems)
         # delta = 0.1 - 0.9 = -0.8; round(-0.8) = -1.0 on the periodic axis.
@@ -300,11 +326,11 @@ class TestMakeBatchWithMic:
 
 
 class TestCandidatesToBatch:
-    def test_packs_indices_shifts_and_rhs_keys(self):
+    def test_packs_indices_shifts_and_query_keys(self):
         lh = make_lh(jnp.zeros((3, 3)), jnp.zeros(3, dtype=int))
         candidates = Candidates(
-            lhs=Index(lh.keys, jnp.array([0, 1])),
-            rhs=Index(lh.keys, jnp.array([1, 2])),
+            key_idx=Index(lh.keys, jnp.array([0, 1])),
+            query_idx=Index(lh.keys, jnp.array([1, 2])),
         )
         shifts = jnp.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
         batch = candidates_to_batch(candidates, shifts, jnp.array([True, False]))
@@ -312,7 +338,7 @@ class TestCandidatesToBatch:
             np.asarray(batch.edges.indices.indices), np.array([[0, 1], [1, 2]])
         )
         npt.assert_array_equal(np.asarray(batch.edges.shifts[:, 0]), np.asarray(shifts))
-        assert batch.rhs_keys == lh.keys
+        assert batch.query_keys == lh.keys
 
 
 class TestMinimumImageShifts:
@@ -323,7 +349,8 @@ class TestMinimumImageShifts:
         )
         systems, _ = make_systems(cell, jnp.array([1.0]))
         candidates = Candidates(
-            lhs=Index(lh.keys, jnp.array([0])), rhs=Index(lh.keys, jnp.array([1]))
+            key_idx=Index(lh.keys, jnp.array([0])),
+            query_idx=Index(lh.keys, jnp.array([1])),
         )
         shifts = _minimum_image_shifts(candidates, lh, lh, systems)
         # delta = -0.2, nearest image is the in-cell one (shift 0).
@@ -347,37 +374,38 @@ class TestRealDistanceSq:
 
 
 class TestContextTableHelpers:
-    def test_edge_rhs_table_prefers_rh(self):
+    def test_edge_query_table_prefers_queries(self):
         lh = make_lh(jnp.zeros((3, 3)), jnp.zeros(3, dtype=int))
         rh = make_lh(jnp.zeros((2, 3)), jnp.zeros(2, dtype=int))
-        assert edge_rhs_table(make_pipeline_ctx(lh)) is lh
-        assert edge_rhs_table(make_pipeline_ctx(lh, rh)) is rh
+        assert make_pipeline_ctx(lh).edge_query_table is lh
+        assert make_pipeline_ctx(lh, rh).edge_query_table is rh
 
     def test_query_table_self_full_vs_subset_vs_bipartite(self):
         lh = make_lh(jnp.zeros((4, 3)), jnp.zeros(4, dtype=int))
         rh = make_lh(jnp.zeros((2, 3)), jnp.zeros(2, dtype=int))
-        assert query_table(make_pipeline_ctx(lh)).size == 4
+        assert make_pipeline_ctx(lh).query_table.size == 4
         assert (
-            query_table(make_pipeline_ctx(lh, for_indices=jnp.array([1, 3]))).size == 2
+            make_pipeline_ctx(lh, queried_keys=jnp.array([1, 3])).query_table.size == 2
         )
-        assert query_table(make_pipeline_ctx(lh, rh)) is rh
+        assert make_pipeline_ctx(lh, rh).query_table is rh
 
     def test_lift_query_candidates_remaps_rhs_to_lh_ids(self):
         lh = make_lh(jnp.zeros((4, 3)), jnp.zeros(4, dtype=int))
-        ctx = make_pipeline_ctx(lh, for_indices=jnp.array([2, 0]))
-        # query-local rhs ids [0, 1] map through for_indices -> lh ids [2, 0].
+        ctx = make_pipeline_ctx(lh, queried_keys=jnp.array([2, 0]))
+        # query-local rhs ids [0, 1] map through queried_keys -> lh ids [2, 0].
         candidates = Candidates(
-            lhs=Index(lh.keys, jnp.array([1, 3])),
-            rhs=Index(lh.keys, jnp.array([0, 1])),
+            key_idx=Index(lh.keys, jnp.array([1, 3])),
+            query_idx=Index(lh.keys, jnp.array([0, 1])),
         )
         lifted = lift_query_candidates(candidates, ctx)
-        npt.assert_array_equal(np.asarray(lifted.lhs.indices), np.array([1, 3]))
-        npt.assert_array_equal(np.asarray(lifted.rhs.indices), np.array([2, 0]))
+        npt.assert_array_equal(np.asarray(lifted.key_idx.indices), np.array([1, 3]))
+        npt.assert_array_equal(np.asarray(lifted.query_idx.indices), np.array([2, 0]))
 
-    def test_lift_query_candidates_noop_without_for_indices(self):
+    def test_lift_query_candidates_noop_without_queried_keys(self):
         lh = make_lh(jnp.zeros((4, 3)), jnp.zeros(4, dtype=int))
         ctx = make_pipeline_ctx(lh)
         candidates = Candidates(
-            lhs=Index(lh.keys, jnp.array([0])), rhs=Index(lh.keys, jnp.array([1]))
+            key_idx=Index(lh.keys, jnp.array([0])),
+            query_idx=Index(lh.keys, jnp.array([1])),
         )
         assert lift_query_candidates(candidates, ctx) is candidates
