@@ -213,6 +213,8 @@ class LensCapacity[State, Value]:
             required_capacity = required_capacity[..., None]
 
         new_capacity = next_higher_power(required_capacity, self.base)
+        new_capacity = jnp.maximum(new_capacity, required_capacity)
+
         new_capacity = jnp.where(required_capacity <= size, size, new_capacity)
 
         max_fn = functools.partial(
@@ -337,7 +339,6 @@ class LensCapacityFix[State, Value]:
         )
         new_sizes = jax.tree.unflatten(treedef, list(map(max, sizes, new_sizes)))
         return self.lens.set(state, new_sizes)
-
 
 if TYPE_CHECKING:
 
